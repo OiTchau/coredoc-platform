@@ -67,6 +67,11 @@ function asParentIssue(item: Record<string, unknown>): TriggeredIssue | null {
   return parent && typeof parent === 'object' ? asTriggeredIssue(parent as Record<string, unknown>) : null;
 }
 
+/** The search result's parent carries no project field; an issue key is its project's key, a dash and a number. */
+function projectOfKey(issueKey: string): string {
+  return issueKey.slice(0, issueKey.lastIndexOf('-'));
+}
+
 @Injectable()
 export class CloudAgentRunTrigger {
   private readonly logger = new Logger(CloudAgentRunTrigger.name);
@@ -179,11 +184,15 @@ export class CloudAgentRunTrigger {
     const { children } = trigger;
     const jql = statusTriggerJql(jira.projectKeys, { ...children, since: trigger.since }, this.now());
     const parents = new Map<string, { issue: TriggeredIssue; stories: string[] }>();
+    const projects = new Set(jira.projectKeys);
     await this.eachBatch(workspaceId, client, jql, [...TRIGGER_FIELDS, 'parent'], workflowId, async (items) => {
       for (const item of items) {
         const story = asTriggeredIssue(item);
         if (!story) continue;
         const parent = asParentIssue(item);
+        // The search is limited to the connector's projects, but a child's parent may live in another
+        // one: a run there would read and move an issue the workspace never gave the connector.
+        if (parent && !projects.has(projectOfKey(parent.key))) continue;
         const group = parents.get((parent ?? story).id) ?? { issue: parent ?? story, stories: [] };
         if (parent) group.stories.push(story.key);
         parents.set(group.issue.id, group);

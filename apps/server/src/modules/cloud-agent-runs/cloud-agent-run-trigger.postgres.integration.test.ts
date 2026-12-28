@@ -450,6 +450,16 @@ describe.skipIf(!TEST_DATABASE_URL)('starting cloud agent runs: Jira trigger and
     const end = (runId: string, status: 'done' | 'failed') =>
       prisma.cloudAgentRun.update({ where: { id: runId }, data: { status, finishedAt: clock() } });
 
+    it('a released story whose parent is outside the configured projects starts nothing', async () => {
+      const { id, jira } = await reviewed();
+      const outside = { id: '30010', key: 'OUT-10', labels: [], type: 'Epic', status: 'In Progress' };
+      jira.issues = [outside, story(1, 'Deployed', outside.key)];
+
+      await trigger();
+
+      expect(await stored(id)).toEqual([]);
+    });
+
     it('released stories start one partial review on their epic; a story released meanwhile waits for it to end, and the last one makes the review final', async () => {
       const { id, jira } = await reviewed();
       jira.issues = [EPIC, story(1), story(2), story(3, 'In Progress')];
