@@ -3,7 +3,7 @@ import { configFromEnv } from '../../config/app-config.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import type { CloudAgentRun } from '../../generated/prisma/client.js';
 import { SlackClient, SlackError } from '../../libs/slack/slack-client.js';
-import { type JiraIssue, JiraNotFoundError } from '../delivery/jira-client.js';
+import { JiraApiError, JiraAuthError, type JiraIssue, JiraNotFoundError } from '../delivery/jira-client.js';
 import { recordedPullRequests } from './cloud-agent-run-delivery.service.js';
 import { CloudAgentRunJiraConnector } from './cloud-agent-run-jira-connector.js';
 import { consultantIndexes, openSlotsOutside } from './cloud-agent-run-questions.service.js';
@@ -86,6 +86,18 @@ function slackFromEnv(): SlackNotices | null {
  * of the pull requests the server recorded for an ended run. Slack keeps no marker
  * to read back, so a send whose result was lost is repeated once its claim expires.
  */
+/**
+ * A refusal that concerns one story or one person: it is counted in the run's warning and the rest
+ * goes on. Everything else (a timeout, a rate limit, a server error) may pass, so the whole notice
+ * is tried again and nobody is marked as told who was not.
+ */
+function aboutOneRecipient(error: unknown): boolean {
+  if (error instanceof SlackError) return !error.transient;
+  // The issue's own read worked just before, so a refused read is about this story, not the connector.
+  if (error instanceof JiraAuthError) return true;
+  return error instanceof JiraApiError && error.status >= 400 && error.status < 500;
+}
+
 @Injectable()
 export class CloudAgentRunSlackNotices {
   private readonly logger = new Logger(CloudAgentRunSlackNotices.name);
@@ -177,10 +189,13 @@ export class CloudAgentRunSlackNotices {
       const person = (issue: JiraIssue, field: 'reporter' | 'assignee') =>
         (issue.fields as Record<string, unknown> | undefined)?.[field] ?? null;
       const reporter = emailOf(person(await jira.getIssue(jiraIssueId, ['reporter']), 'reporter'));
-      const told = new Set(reporter ? [reporter] : []);
+      // The assignees are read first and each is told once, of all their stories: a retry after a
+      // failure then finds those stories dealt with, and repeats no message.
+      const storiesOf = new Map<string, string[]>();
       for (const key of (releaseScopeOf(run)?.issueKeys ?? []).filter((story) => !informed.includes(story))) {
+        let assignee: unknown;
         try {
-          const assignee = await jira
+          assignee = await jira
             .getIssue(key, ['assignee'])
             .then((story) => person(story, 'assignee'))
             .catch((error) => {
@@ -188,20 +203,30 @@ export class CloudAgentRunSlackNotices {
               if (error instanceof JiraNotFoundError) return null;
               throw error;
             });
-          const email = emailOf(assignee);
-          if (assignee && !(email && told.has(email))) {
-            const userId = email ? await client.lookupUserByEmail(email) : null;
-            if (userId) await client.postMessage(userId, [INFORMED_TEXT, key, runUrl].filter(Boolean).join(' '));
-            else unresolved += 1;
-            if (email) told.add(email);
-          }
         } catch (error) {
-          // Slack being unreachable is tried again with the whole notice. Anything else is about this
-          // one story, and must not keep the reporter from being asked to act.
-          if (error instanceof SlackError && error.transient) throw error;
+          if (!aboutOneRecipient(error)) throw error;
           unresolved += 1;
+          informed.push(key);
+          continue;
         }
-        informed.push(key);
+        const email = emailOf(assignee);
+        if (email && email !== reporter) storiesOf.set(email, [...(storiesOf.get(email) ?? []), key]);
+        else {
+          if (assignee && !email) unresolved += 1;
+          informed.push(key);
+        }
+      }
+      for (const [email, stories] of storiesOf) {
+        try {
+          const userId = await client.lookupUserByEmail(email);
+          if (userId) {
+            await client.postMessage(userId, [INFORMED_TEXT, stories.join(', '), runUrl].filter(Boolean).join(' '));
+          } else unresolved += stories.length;
+        } catch (error) {
+          if (!aboutOneRecipient(error)) throw error;
+          unresolved += stories.length;
+        }
+        informed.push(...stories);
       }
       const userId = reporter ? await client.lookupUserByEmail(reporter) : null;
       if (!userId) {
