@@ -911,5 +911,99 @@ describe.skipIf(!TEST_DATABASE_URL)('cloud agent runs: questions and policies (P
       expect(await warnings(lost.run.id)).toEqual([expect.stringMatching(/Slack could not be reached/)]);
       expect((await detail(lost.run.id)).status).toBe('awaiting_answer');
     });
+
+    describe('for a run a Jira status started', () => {
+      const person = (name: string) => ({
+        accountId: `acc-${name}`,
+        displayName: name,
+        emailAddress: `${name}@example.com`,
+      });
+
+      /** A run nobody started, reviewing the given stories of its issue, parked on a question. */
+      async function parkUnwatched(stories: string[] = []) {
+        const run = await startRun();
+        const issueKey = `PROJ-${issueSeed}`;
+        jira.issues.get(issueKey)!.reporter = person('reporter');
+        await prisma.cloudAgentRun.update({
+          where: { id: run.id },
+          data: {
+            startedBy: null,
+            trigger: stories.length ? 'jira_child' : 'jira_status',
+            releaseScope: { mode: stories.length ? 'partial' : 'final', issueKeys: stories },
+            waitingLimitSeconds: 30 * 86_400,
+          },
+        });
+        const turn = await claimTurn();
+        const reported = await turnCall(turn, 'questions', question()).expect(200);
+        await complete(turn).expect(200);
+        return { run, issueKey, requestId: reported.body.requestId as string };
+      }
+
+      it('asks the issue’s reporter to act at each wait and tells each covered story’s assignee once; someone Slack does not know leaves a warning that names no address', async () => {
+        const [known, unknown] = [`PROJ-${issueSeed + 1}01`, `PROJ-${issueSeed + 1}02`];
+        jira.add({ key: known, summary: 'Released story', project: 'PROJ', assignee: person('one') });
+        jira.add({ key: unknown, summary: 'Another released story', project: 'PROJ', assignee: person('two') });
+        slack.users = new Map([
+          ['reporter@example.com', 'U_REPORTER'],
+          ['one@example.com', 'U_ONE'],
+        ]);
+        const { run, issueKey, requestId } = await parkUnwatched([known, unknown]);
+
+        await sweep.tick();
+        await sweep.tick();
+
+        expect(slack.sent.map((sent) => sent.userId)).toEqual(['U_ONE', 'U_REPORTER']);
+        const link = `/w/carq-${RUN}/agent-runs/${run.id}`;
+        expect(slack.sent[0].text).toMatch(new RegExp(`^For your information: .*: ${known} \\S+${link}$`));
+        expect(slack.sent[1].text.split('\n')).toEqual([
+          expect.stringMatching(
+            new RegExp(`issue you reported has questions and waits for answers: ${issueKey} \\S+${link}$`),
+          ),
+          'Questions waiting: 2.',
+        ]);
+        const warned = await warnings(run.id);
+        expect(warned).toEqual([expect.stringMatching(/assignee of 1 covered story/)]);
+        expect(warned.join(' ')).not.toContain('@');
+
+        await answer(run.id, requestId, goodAnswers).expect(200);
+        const next = await claimTurn();
+        await turnCall(next, 'propose-scope', proposal()).expect(200);
+        await complete(next).expect(200);
+        await sweep.tick();
+
+        expect(slack.sent.map((sent) => sent.userId)).toEqual(['U_ONE', 'U_REPORTER', 'U_REPORTER']);
+        expect(slack.sent[2].text).toMatch(/has a proposal and waits for a reviewer/);
+        expect(await warnings(run.id)).toHaveLength(1);
+      });
+
+      it('reminds the reporter every two days of the same wait, three times at most, and never once the wait has ended', async () => {
+        slack.users = new Map([['reporter@example.com', 'U_REPORTER']]);
+        const waiting = await parkUnwatched();
+        await sweep.tick();
+        expect(slack.sent).toHaveLength(1);
+
+        now = new Date(now.getTime() + 47 * HOUR);
+        await sweep.tick();
+        expect(slack.sent).toHaveLength(1);
+        now = new Date(now.getTime() + HOUR + 60_000);
+        await sweep.tick();
+        expect(slack.sent).toHaveLength(2);
+        for (const expected of [3, 4, 4]) {
+          now = new Date(now.getTime() + 2 * DAY + 60_000);
+          await sweep.tick();
+          expect(slack.sent).toHaveLength(expected);
+        }
+        expect(new Set(slack.sent.map((sent) => sent.text)).size).toBe(1);
+
+        slack.sent = [];
+        const answered = await parkUnwatched();
+        await sweep.tick();
+        await answer(answered.run.id, answered.requestId, goodAnswers).expect(200);
+        now = new Date(now.getTime() + 2 * DAY + 60_000);
+        await sweep.tick();
+        expect(slack.sent).toHaveLength(1);
+        expect(await warnings(waiting.run.id)).toEqual([]);
+      });
+    });
   });
 });

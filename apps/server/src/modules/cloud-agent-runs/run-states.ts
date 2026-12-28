@@ -40,9 +40,14 @@ export function activeStatusOf(phase: string): RunStatus {
 export enum RunTrigger {
   JiraLabel = 'jira_label',
   JiraStatus = 'jira_status',
+  /** A child issue entered its trigger's child status; the run is on the parent. The column holds 16 characters. */
+  JiraChildStatus = 'jira_child',
   Manual = 'manual',
   Rerun = 'rerun',
 }
+
+/** Nobody started these runs: a Jira status did. */
+export const STATUS_TRIGGERS: readonly string[] = [RunTrigger.JiraStatus, RunTrigger.JiraChildStatus];
 
 export enum TurnState {
   Queued = 'queued',

@@ -350,6 +350,33 @@ describe('AgentRunsPanel', () => {
     });
   });
 
+  it('saving keeps a trigger’s child issues, and the status chosen for the parent goes with them', async () => {
+    workflows = [];
+    settings = {
+      ...settings,
+      enabled: true,
+      runOwner: { userId: 'u1', email: 'admin@x.test', valid: true },
+      workflowTriggers: {
+        review: { status: 'Done', issueTypes: ['Epic'], children: { status: 'In Progress', issueTypes: ['Story'] } },
+      },
+    };
+    mount();
+
+    await choose('Status the parent moves to while review (no runner advertises it) reviews part of it', 'To Do');
+    fireEvent.click(screen.getByRole('button', { name: 'Save settings' }));
+
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0]!.body).toMatchObject({
+      workflowTriggers: {
+        review: {
+          status: 'Done',
+          issueTypes: ['Epic'],
+          children: { status: 'In Progress', issueTypes: ['Story'], parentStatus: 'To Do' },
+        },
+      },
+    });
+  });
+
   it('a saved trigger of a workflow no runner advertises any more stays listed, so an admin can turn it off', async () => {
     workflows = [];
     settings = {

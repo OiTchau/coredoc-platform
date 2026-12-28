@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { AuthModule } from '../../auth/auth.module.js';
 import { DatabaseModule } from '../../database/database.module.js';
 import { GithubRepositoryResolver } from '../../libs/github/github-repository-resolver.service.js';
+import { IntentReleaseService } from '../intent/intent-release.service.js';
 import { IntentReviewService } from '../intent/intent-review.service.js';
 import { CLOUD_AGENT_RUN_ARCHIVE_STORE, ObjectStorageArchiveStore } from './cloud-agent-run-archive.store.js';
 import { CloudAgentRunActivityService } from './cloud-agent-run-activity.service.js';
@@ -57,8 +58,10 @@ export const cloudAgentRunsCoreProviders = [
   CloudAgentRunActivityService,
   CloudAgentRunConsultantService,
   GithubRepositoryResolver,
-  // Stateless over the database: accepting a proposal makes the intent review decisions it lists.
+  // Stateless over the database: accepting a proposal makes the intent review decisions it lists
+  // and records the delivery it names.
   IntentReviewService,
+  IntentReleaseService,
 ];
 
 const archiveStoreProvider = { provide: CLOUD_AGENT_RUN_ARCHIVE_STORE, useClass: ObjectStorageArchiveStore };

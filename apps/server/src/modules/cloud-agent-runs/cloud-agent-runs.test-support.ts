@@ -17,7 +17,8 @@ export interface FakeJiraIssue {
   labels?: string[];
   description?: unknown;
   statusId?: string;
-  assignee?: { accountId: string; displayName: string };
+  assignee?: { accountId: string; displayName: string; emailAddress?: string };
+  reporter?: { accountId: string; displayName: string; emailAddress?: string };
 }
 
 /** The statuses the fake's workflow knows; a new issue is in To Do. */
@@ -112,6 +113,7 @@ export class FakeJira {
         issuetype: { name: issue.issueType ?? 'Story', hierarchyLevel: issue.issueType === 'Epic' ? 1 : 0 },
         project: { key: issue.project },
         assignee: issue.assignee ?? null,
+        reporter: issue.reporter ?? null,
         parent: parent
           ? {
               id: parent.id,

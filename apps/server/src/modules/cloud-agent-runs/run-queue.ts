@@ -3,7 +3,7 @@
  * and promotion see one consistent order across all processes.
  */
 import { randomUUID } from 'node:crypto';
-import { RepositoryMode, type WorkflowShape } from '@coredoc/core/agent-runner';
+import { type ReleaseScope, RepositoryMode, type WorkflowShape } from '@coredoc/core/agent-runner';
 import type { AgentRunSettings, CloudAgentRun, Prisma } from '../../generated/prisma/client.js';
 import { activeGithubConnectors } from '../../libs/github/github-repository-resolver.service.js';
 import { FAILURE_MESSAGES } from './failure-codes.js';
@@ -13,14 +13,15 @@ import {
   type QuestionsPolicy,
   type RunFailureCode,
   RunStatus,
-  type RunTrigger,
+  RunTrigger,
   type ScopeAcceptancePolicy,
   ServerEventType,
   TERMINAL_RUN_STATUSES,
 } from './run-states.js';
 import { appendRunEvents, type Tx } from './run-store.js';
 import { issueUnavailable } from './run-checks.js';
-import { firstPhase, issueStatusFor, newSessionIds } from './run-workflow.js';
+import { releaseScopeOf } from './release-scope.js';
+import { firstPhase, issueStatusFor, newSessionIds, releaseStartedStatus } from './run-workflow.js';
 
 export interface NewRun {
   /** Null, with `issueKey`, for a run that starts from its workflow's input and attaches the issue later. */
@@ -43,6 +44,7 @@ export interface NewRun {
   scopeAcceptancePolicy: ScopeAcceptancePolicy;
   seeds: string[];
   notes?: string | null;
+  releaseScope?: ReleaseScope | null;
   /** A Jira-triggered run that fails validation is created `failed`. */
   failure?: { code: RunFailureCode; reason: string };
 }
@@ -104,6 +106,7 @@ export async function createRun(
       seeds: input.seeds,
       notes: input.notes ?? null,
       ...(input.input ? { input: input.input } : {}),
+      ...(input.releaseScope ? { releaseScope: input.releaseScope } : {}),
       runOrdinal: ordinal,
       branch: id ? `coredoc/run-${id.slice(0, 8)}` : runBranch(issueKey!, ordinal),
       maxSpendUsd: settings.maxSpendUsd,
@@ -179,10 +182,17 @@ export async function promoteQueuedRuns(
       continuations: true,
       startedAt: true,
       workflow: true,
+      trigger: true,
+      releaseScope: true,
     },
   });
-  for (const { id, jiraIssueId, jiraOutcome, phase, continuations, startedAt, workflow } of queued) {
+  for (const { id, jiraIssueId, jiraOutcome, phase, continuations, startedAt, workflow, ...run } of queued) {
     const status = activeStatusOf(phase);
+    // A run a child's status started moves its issue as its trigger says; the workspace's started status is not for it.
+    const startedStatus =
+      run.trigger === RunTrigger.JiraChildStatus
+        ? releaseStartedStatus(settings, workflow, releaseScopeOf(run))
+        : issueStatusFor(settings, workflow, settings.startedStatus);
     await tx.cloudAgentRun.update({
       where: { id },
       data: {
@@ -193,7 +203,7 @@ export async function promoteQueuedRuns(
           jiraOutcomeOf({ jiraOutcome }),
           StatusEvent.Started,
           // A run without an issue has nothing to move yet.
-          jiraIssueId === null ? null : issueStatusFor(settings, workflow, settings.startedStatus),
+          jiraIssueId === null ? null : startedStatus,
           at,
         ) as unknown as Prisma.InputJsonObject,
       },

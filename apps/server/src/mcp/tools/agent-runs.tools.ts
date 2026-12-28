@@ -196,7 +196,7 @@ export class AgentRunsTools {
     name: 'agent_run_accept',
     annotations: toolAnnotations('agent_run_accept'),
     description:
-      'Accept a run’s latest proposed specification as the user; the run goes on to its next phase with it. It also makes the product intent review decisions listed in `latestSpec.intentReview`, in the user’s name. Do this only when the user told you to accept this version.',
+      'Accept a run’s latest proposed specification as the user; the run goes on to its next phase with it. It also makes the product intent review decisions listed in `latestSpec.intentReview`, and records the delivery of the rules listed in `latestSpec.intentDelivery`, in the user’s name. Do this only when the user told you to accept this version.',
     parameters: AcceptSchema,
   })
   agentRunAccept(args: unknown, _context: Context, request: Request) {

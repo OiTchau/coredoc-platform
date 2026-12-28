@@ -1,5 +1,5 @@
 import { BadRequestException, HttpException, HttpStatus, Inject, Injectable, Optional } from '@nestjs/common';
-import { DEFAULT_WORKFLOW_ID, RepositoryMode, type WorkflowShape } from '@coredoc/core/agent-runner';
+import { DEFAULT_WORKFLOW_ID, type ReleaseScope, RepositoryMode, type WorkflowShape } from '@coredoc/core/agent-runner';
 import { PrismaService } from '../../database/prisma.service.js';
 import type { AgentRunSettings, CloudAgentRun, CloudAgentRunTurn, Prisma } from '../../generated/prisma/client.js';
 import { GithubRepositoryResolver } from '../../libs/github/github-repository-resolver.service.js';
@@ -25,6 +25,7 @@ import { REPOSITORY_LABEL_PREFIX, resolveSeeds, seedKeysFromLabels } from './clo
 import { CloudAgentRunSettingsService } from './cloud-agent-run-settings.service.js';
 import { CloudAgentRunWorkflows, type WorkflowActor } from './cloud-agent-run-workflows.service.js';
 import type { ListRunsQuery, StartRunInput } from './cloud-agent-runs.contract.js';
+import { isWholeReview, releaseScopeOf, uncoveredStories } from './release-scope.js';
 import { assignedConsultants } from './run-consultants.js';
 import { parseRunInput } from './run-input.js';
 import {
@@ -181,15 +182,18 @@ export class CloudAgentRunService {
         scopeAcceptancePolicy: fromColumn(ScopeAcceptancePolicy, previous.scopeAcceptancePolicy),
         seeds: previous.seeds,
         notes: previous.notes,
+        // A re-run of a partial review reviews the same stories, not the whole issue.
+        releaseScope: releaseScopeOf(previous),
       });
     });
     return this.detail(workspaceId, runId);
   }
 
   /**
-   * Only when the issue never had a run of that workflow in this workspace: the label starts the
-   * default workflow, a status the workflow it is configured for. Invalid seed labels create the
-   * run `failed`, so the trigger never retries it.
+   * Only when the issue never had a whole run of that workflow in this workspace: the label starts
+   * the default workflow, a status the workflow it is configured for. A run a child's status started
+   * is created for the stories of `releaseScope` no earlier review covers, and not at all when none
+   * is left. Invalid seed labels create the run `failed`, so the trigger never retries it.
    */
   async createFromJira(
     workspaceId: string,
@@ -197,7 +201,8 @@ export class CloudAgentRunService {
     jiraConnectorId: string,
     issue: TriggeredIssue,
     workflowId: string = DEFAULT_WORKFLOW_ID,
-    trigger: RunTrigger.JiraLabel | RunTrigger.JiraStatus = RunTrigger.JiraLabel,
+    trigger: RunTrigger.JiraLabel | RunTrigger.JiraStatus | RunTrigger.JiraChildStatus = RunTrigger.JiraLabel,
+    releaseScope: ReleaseScope | null = null,
   ): Promise<boolean> {
     // Without a runner that has the workflow, the next tick tries again.
     const workflow = await this.workflows.shape(workspaceId, workflowId);
@@ -209,12 +214,20 @@ export class CloudAgentRunService {
     try {
       return await this.prisma.$transaction(async (tx) => {
         await lockCloudAgentRunCreation(tx, workspaceId);
-        const existing = await tx.cloudAgentRun.findFirst({
+        const earlier = await tx.cloudAgentRun.findMany({
           where: { workspaceId, jiraIssueId: issue.id, workflow: workflowId },
-          select: { id: true },
+          select: { releaseScope: true, status: true, finishedAt: true },
         });
-        if (existing) return false;
+        let scope = releaseScope;
+        if (trigger === RunTrigger.JiraChildStatus && scope?.issueKeys.length) {
+          const issueKeys = uncoveredStories(scope.issueKeys, earlier, this.now());
+          if (issueKeys.length === 0) return false;
+          scope = { ...scope, issueKeys };
+        } else if (earlier.some(isWholeReview)) {
+          return false;
+        }
         await this.createAndPromote(tx, workspaceId, settings, {
+          releaseScope: scope,
           jiraIssueId: issue.id,
           issueKey: issue.key,
           issueTitle: issue.summary,
@@ -228,7 +241,7 @@ export class CloudAgentRunService {
           // The workspace's acceptance policy was chosen for the label's workflow; a run nobody
           // started, of another workflow, never goes past its proposal without a person.
           scopeAcceptancePolicy:
-            trigger === RunTrigger.JiraStatus
+            trigger !== RunTrigger.JiraLabel
               ? ScopeAcceptancePolicy.Required
               : (workflow.acceptance ?? fromColumn(ScopeAcceptancePolicy, settings.scopeAcceptancePolicy)),
           ...outcome,

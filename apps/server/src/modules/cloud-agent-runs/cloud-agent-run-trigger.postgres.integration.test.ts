@@ -45,6 +45,10 @@ interface FakeIssue {
   labels: string[];
   type?: string;
   status?: string;
+  /** The key of the parent issue. */
+  parent?: string;
+  /** In a status of Jira's done category. */
+  done?: boolean;
 }
 
 class FakeJira {
@@ -91,15 +95,25 @@ class FakeJira {
           .exec(jql)?.[1]
           ?.match(/"([^"]+)"/g)
           ?.map((t) => t.slice(1, -1));
+        const childOf = /parent = "([^"]+)"/.exec(jql)?.[1];
+        const notIn = /status != "([^"]+)"/.exec(jql)?.[1];
         const matches = (issue: FakeIssue) =>
-          status ? issue.status === status && types?.includes(issue.type ?? '') : label && issue.labels.includes(label);
+          childOf
+            ? issue.parent === childOf && issue.status !== notIn && !issue.done
+            : status
+              ? issue.status === status && types?.includes(issue.type ?? '')
+              : label && issue.labels.includes(label);
+        const wire = (issue: FakeIssue) => ({
+          id: issue.id,
+          key: issue.key,
+          fields: { summary: `Summary of ${issue.key}`, labels: issue.labels, updated: '2026-10-10T08:00:00.000Z' },
+        });
         const items: JiraIssue[] = this.issues
           .filter((issue) => projects?.includes(issue.key.split('-')[0]!) && matches(issue))
-          .map((issue) => ({
-            id: issue.id,
-            key: issue.key,
-            fields: { summary: `Summary of ${issue.key}`, labels: issue.labels, updated: '2026-10-10T08:00:00.000Z' },
-          }));
+          .map((issue) => {
+            const parent = this.issues.find((candidate) => candidate.key === issue.parent);
+            return parent ? { ...wire(issue), fields: { ...wire(issue).fields, parent: wire(parent) } } : wire(issue);
+          });
         if (this.batchSize === null) return { items, nextPageToken: null };
         const from = Number(options.nextPageToken ?? 0);
         const next = from + this.batchSize;
@@ -387,6 +401,161 @@ describe.skipIf(!TEST_DATABASE_URL)('starting cloud agent runs: Jira trigger and
     expect((await stored(reviewRun.id)).jiraOutcome).not.toHaveProperty('transitions');
     await trigger();
     expect((await runs(id)).filter((run) => run.issueKey === 'ORD-1')).toHaveLength(1);
+  });
+
+  describe('a workflow whose trigger names child issues', () => {
+    const review = {
+      id: 'release-review',
+      title: 'Release review',
+      repositories: 'none',
+      delivery: 'none',
+      tools: { jira: [], google: [] },
+      phases: [
+        { id: 'review', gate: 'acceptance' },
+        { id: 'write', gate: 'none' },
+      ],
+    } as typeof DEFAULT_WORKFLOW;
+    const TRIGGER = {
+      status: 'Ready for Production',
+      issueTypes: ['Epic'],
+      children: { status: 'Deployed', issueTypes: ['Story'], parentStatus: 'Releasing' },
+    };
+    const EPIC = { id: '20010', key: 'ORD-10', labels: [], type: 'Epic', status: 'In Progress' };
+    const story = (n: number, status = 'Deployed', parent: string | undefined = EPIC.key): FakeIssue => ({
+      id: `2001${n}`,
+      key: `ORD-1${n}`,
+      labels: [],
+      type: 'Story',
+      status,
+      parent,
+    });
+
+    async function reviewed() {
+      const made = await workspace({
+        settings: { maxStartedRuns: 5, startedStatus: 'In Progress', workflowTriggers: { 'release-review': TRIGGER } },
+      });
+      await advertiseWorkflows(prisma, made.id, [DEFAULT_WORKFLOW, review]);
+      return made;
+    }
+
+    /** The workspace's runs, oldest first, as stored. */
+    const stored = async (workspaceId: string) =>
+      (await prisma.cloudAgentRun.findMany({ where: { workspaceId }, orderBy: [{ createdAt: 'asc' }] })).map((run) => ({
+        id: run.id,
+        issueKey: run.issueKey,
+        trigger: run.trigger,
+        scope: run.releaseScope as { mode: string; issueKeys: string[] } | null,
+        movesTo: (run.jiraOutcome as { transitions?: { started?: { status: string } } }).transitions?.started?.status,
+      }));
+    const end = (runId: string, status: 'done' | 'failed') =>
+      prisma.cloudAgentRun.update({ where: { id: runId }, data: { status, finishedAt: clock() } });
+
+    it('released stories start one partial review on their epic; a story released meanwhile waits for it to end, and the last one makes the review final', async () => {
+      const { id, jira } = await reviewed();
+      jira.issues = [EPIC, story(1), story(2), story(3, 'In Progress')];
+
+      await Promise.all([trigger(), trigger()]);
+      await trigger();
+
+      const [partial, ...none] = await stored(id);
+      expect(none).toEqual([]);
+      expect(partial).toMatchObject({ issueKey: 'ORD-10', trigger: 'jira_child', movesTo: 'Releasing' });
+      expect(partial!.scope).toEqual({ mode: 'partial', issueKeys: expect.arrayContaining(['ORD-11', 'ORD-12']) });
+      expect(partial!.scope!.issueKeys).toHaveLength(2);
+      expect((await prisma.cloudAgentRun.findUniqueOrThrow({ where: { id: partial!.id } })).scopeAcceptancePolicy).toBe(
+        'required',
+      );
+
+      jira.issues = [EPIC, story(1), story(2), story(3)];
+      await trigger();
+      expect(await stored(id)).toHaveLength(1);
+
+      await end(partial!.id, 'done');
+      await trigger();
+      const [, final, ...more] = await stored(id);
+      expect(more).toEqual([]);
+      expect(final).toMatchObject({
+        issueKey: 'ORD-10',
+        trigger: 'jira_child',
+        scope: { mode: 'final', issueKeys: ['ORD-13'] },
+        movesTo: 'Ready for Production',
+      });
+
+      // The epic the run moved to the workflow's own status is found by that trigger too: it has its final review.
+      await end(final!.id, 'done');
+      jira.issues = [{ ...EPIC, status: 'Ready for Production' }, story(1), story(2), story(3)];
+      await trigger();
+      expect(await stored(id)).toHaveLength(2);
+    });
+
+    it('a released issue without a parent gets one review of itself, which moves nothing', async () => {
+      const { id, jira } = await reviewed();
+      jira.issues = [story(1, 'Deployed', undefined)];
+
+      await trigger();
+      await trigger();
+
+      expect(await stored(id)).toEqual([
+        expect.objectContaining({
+          issueKey: 'ORD-11',
+          trigger: 'jira_child',
+          scope: { mode: 'final', issueKeys: [] },
+          movesTo: undefined,
+        }),
+      ]);
+    });
+
+    it('an epic a person moves to the workflow’s status gets its final review after partial ones, once', async () => {
+      const { id, jira } = await reviewed();
+      jira.issues = [EPIC, story(1), story(2, 'In Progress')];
+      await trigger();
+      const [partial] = await stored(id);
+      expect(partial!.scope).toEqual({ mode: 'partial', issueKeys: ['ORD-11'] });
+      await end(partial!.id, 'done');
+
+      jira.issues = [{ ...EPIC, status: 'Ready for Production' }, story(1), story(2, 'In Progress')];
+      await trigger();
+      await trigger();
+
+      const [, final, ...more] = await stored(id);
+      expect(more).toEqual([]);
+      // Its own status started it, so the run leaves that status alone.
+      expect(final).toMatchObject({
+        issueKey: 'ORD-10',
+        trigger: 'jira_status',
+        scope: { mode: 'final', issueKeys: [] },
+        movesTo: undefined,
+      });
+
+      // The final review covers the epic: a story released after it starts nothing.
+      await end(final!.id, 'done');
+      jira.issues = [{ ...EPIC, status: 'Ready for Production' }, story(1), story(2)];
+      await trigger();
+      expect(await stored(id)).toHaveLength(2);
+    });
+
+    it('a partial review that failed covers its stories for a day, then they are reviewed again; a cancelled one covers them for good', async () => {
+      const { id, jira } = await reviewed();
+      jira.issues = [EPIC, story(1), story(2, 'In Progress')];
+      await trigger();
+      const [failed] = await stored(id);
+      await end(failed!.id, 'failed');
+
+      tick += 3600;
+      await trigger();
+      expect(await stored(id)).toHaveLength(1);
+
+      tick += 24 * 3600;
+      await trigger();
+      const [, again, ...more] = await stored(id);
+      expect(more).toEqual([]);
+      expect(again!.scope).toEqual({ mode: 'partial', issueKeys: ['ORD-11'] });
+
+      await finish(again!.id);
+      tick += 48 * 3600;
+      await trigger();
+      expect(await stored(id)).toHaveLength(2);
+    });
   });
 
   it('a status trigger looks back to when it was saved, at most thirty days, and a day when that is unknown', () => {

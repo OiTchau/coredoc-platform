@@ -276,6 +276,37 @@ export function SpecDocument({
         </Section>
       )}
 
+      {spec.intentDelivery && (
+        <Section
+          title={
+            spec.intentDeliveryResult
+              ? 'Product rules recorded as delivered by accepting this'
+              : 'Product rules you record as delivered by accepting this'
+          }
+        >
+          <p className="text-[12.5px] text-ink-4">
+            Only rules that are accepted and not yet in effect are recorded.
+            {spec.intentDeliveryResult?.refused && (
+              <span className="text-danger-text"> Nothing was recorded: {spec.intentDeliveryResult.refused}</span>
+            )}
+          </p>
+          <ul aria-label="Product rules to deliver" className="flex flex-col gap-1 text-[13.5px] text-ink-2">
+            {spec.intentDelivery.items.map((rule) => (
+              <li key={rule.id}>
+                <span className="break-all font-mono text-[12.5px]">{rule.id}</span>
+                {rule.title && <> {rule.title}</>}
+                {spec.intentDeliveryResult && !spec.intentDeliveryResult.refused && (
+                  <span className="text-ink-4">
+                    {' '}
+                    ({spec.intentDeliveryResult.delivered.includes(rule.id) ? 'recorded' : 'skipped'})
+                  </span>
+                )}
+              </li>
+            ))}
+          </ul>
+        </Section>
+      )}
+
       {spec.risks.length > 0 && (
         <Section title="Risks">
           <ul className="list-disc pl-5 text-[13.5px] text-ink-2">

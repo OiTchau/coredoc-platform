@@ -59,6 +59,7 @@ import { findWorkspace, useHideShellChrome } from './workspace';
 const TRIGGER_LABELS: Record<string, string> = {
   jira_label: 'Jira label',
   jira_status: 'Jira status',
+  jira_child: 'Jira status of a child',
   manual: 'Manual',
   rerun: 'Re-run',
 };
