@@ -451,6 +451,8 @@ describe.skipIf(!TEST_DATABASE_URL)('starting cloud agent runs: Jira trigger and
         trigger: run.trigger,
         scope: run.releaseScope as { mode: string; issueKeys: string[] } | null,
         movesTo: (run.jiraOutcome as { transitions?: { started?: { status: string } } }).transitions?.started?.status,
+        leavesIn: (run.jiraOutcome as { transitions?: { started?: { unlessIn?: string } } }).transitions?.started
+          ?.unlessIn,
       }));
     const end = (runId: string, status: 'done' | 'failed') =>
       prisma.cloudAgentRun.update({ where: { id: runId }, data: { status, finishedAt: clock() } });
@@ -474,7 +476,13 @@ describe.skipIf(!TEST_DATABASE_URL)('starting cloud agent runs: Jira trigger and
 
       const [partial, ...none] = await stored(id);
       expect(none).toEqual([]);
-      expect(partial).toMatchObject({ issueKey: 'ORD-10', trigger: 'jira_child', movesTo: 'Releasing' });
+      expect(partial).toMatchObject({
+        issueKey: 'ORD-10',
+        trigger: 'jira_child',
+        movesTo: 'Releasing',
+        // A person may move the epic to the workflow's status before this run starts: it stays there.
+        leavesIn: TRIGGER.status,
+      });
       expect(partial!.scope).toEqual({ mode: 'partial', issueKeys: expect.arrayContaining(['ORD-11', 'ORD-12']) });
       expect(partial!.scope!.issueKeys).toHaveLength(2);
       expect((await prisma.cloudAgentRun.findUniqueOrThrow({ where: { id: partial!.id } })).scopeAcceptancePolicy).toBe(

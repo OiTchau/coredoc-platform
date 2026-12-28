@@ -291,7 +291,16 @@ export class CloudAgentRunSlackNotices {
     await this.prisma.$transaction(async (tx) => {
       const locked = await lockRun(tx, run.workspaceId, run.id);
       const current = locked && noticeOf(locked);
-      if (!locked || current?.state !== 'pending' || current.nextAttemptAt !== claim) return;
+      if (!locked || !current) return;
+      if (current.state !== 'pending' || current.nextAttemptAt !== claim) {
+        // The wait changed while the messages went out. The stories already told stay told, or the
+        // notice of the new wait would tell their assignees again.
+        if (patch.informed?.length) {
+          const informed = [...new Set([...(current.informed ?? []), ...patch.informed])];
+          await tx.cloudAgentRun.update({ where: { id: locked.id }, data: { slackNotice: { ...current, informed } } });
+        }
+        return;
+      }
       const waiting: SlackNotice = { ...current, nextAttemptAt: null, ...patch };
       await tx.cloudAgentRun.update({ where: { id: locked.id }, data: { slackNotice: { ...waiting } } });
       const texts = [

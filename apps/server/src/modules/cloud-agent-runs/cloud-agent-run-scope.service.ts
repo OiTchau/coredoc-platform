@@ -4,7 +4,7 @@ import { INTENT_CONFIG, type IntentConfig, configFromEnv } from '../../config/ap
 import { PrismaService } from '../../database/prisma.service.js';
 import type { CloudAgentRun, CloudAgentRunSpecVersion, Prisma } from '../../generated/prisma/client.js';
 import { INTENT_REVIEWER_ROLES } from '../../mcp/intent-auth.js';
-import { IntentPublicException } from '../intent/contract/index.js';
+import { IntentErrorCode, IntentPublicException } from '../intent/contract/index.js';
 import { visibleItems } from '../intent/intent-access.js';
 import { isIntentEnabled } from '../intent/intent-enabled.guard.js';
 import { IntentReleaseService } from '../intent/intent-release.service.js';
@@ -191,6 +191,9 @@ export interface EligibleRepositories {
   eligibility: Map<string, string | null>;
   resolved: Map<string, ResolvedRepository>;
 }
+
+/** How often a delivery is read and recorded while other releases keep moving the ledger's head. */
+const DELIVERY_ATTEMPTS = 3;
 
 @Injectable()
 export class CloudAgentRunScopeService {
@@ -698,6 +701,24 @@ export class CloudAgentRunScopeService {
     reviewer: { id: string; role: string },
     itemIds: string[],
   ): Promise<AppliedIntentDelivery> {
+    // Another release recorded between the preview and the record moves the ledger's head. That says
+    // nothing against these rules, so the delivery is read and recorded again.
+    for (let attempt = 1; ; attempt++) {
+      const applied = await this.tryIntentDelivery(run, version, reviewer, itemIds);
+      if (applied !== 'head_moved' || attempt === DELIVERY_ATTEMPTS) {
+        return applied === 'head_moved'
+          ? { delivered: [], skipped: [], refused: 'Other deliveries kept being recorded at the same time.' }
+          : applied;
+      }
+    }
+  }
+
+  private async tryIntentDelivery(
+    run: CloudAgentRun,
+    version: number,
+    reviewer: { id: string; role: string },
+    itemIds: string[],
+  ): Promise<AppliedIntentDelivery | 'head_moved'> {
     try {
       const previews = await this.intentRelease.previewMany(run.workspaceId, itemIds);
       const due = previews.filter((rule) => rule.authority === 'accepted' && rule.effectivity !== 'effective');
@@ -716,6 +737,7 @@ export class CloudAgentRunScopeService {
       return { delivered, skipped };
     } catch (error) {
       if (!(error instanceof IntentPublicException)) throw error;
+      if (error.publicError.code === IntentErrorCode.ReleaseOutOfOrder) return 'head_moved';
       return { delivered: [], skipped: [], refused: error.publicError.message };
     }
   }

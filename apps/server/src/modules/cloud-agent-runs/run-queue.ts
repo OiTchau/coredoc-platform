@@ -21,7 +21,7 @@ import {
 import { appendRunEvents, type Tx } from './run-store.js';
 import { issueUnavailable } from './run-checks.js';
 import { releaseScopeOf } from './release-scope.js';
-import { firstPhase, issueStatusFor, newSessionIds, releaseStartedStatus } from './run-workflow.js';
+import { firstPhase, issueStatusFor, newSessionIds, releaseStartedStatus, workflowTriggersOf } from './run-workflow.js';
 
 export interface NewRun {
   /** Null, with `issueKey`, for a run that starts from its workflow's input and attaches the issue later. */
@@ -189,10 +189,20 @@ export async function promoteQueuedRuns(
   for (const { id, jiraIssueId, jiraOutcome, phase, continuations, startedAt, workflow, ...run } of queued) {
     const status = activeStatusOf(phase);
     // A run a child's status started moves its issue as its trigger says; the workspace's started status is not for it.
+    // It moves its issue once, at its first start: a continued run would pull back an issue that has moved on.
+    const scope = releaseScopeOf(run);
     const startedStatus =
       run.trigger === RunTrigger.JiraChildStatus
-        ? releaseStartedStatus(settings, workflow, releaseScopeOf(run))
+        ? continuations === 0
+          ? releaseStartedStatus(settings, workflow, scope)
+          : null
         : issueStatusFor(settings, workflow, settings.startedStatus);
+    // A partial review may start after a person moved the issue to the workflow's own status to ask
+    // for the final one: moving it out of there would lose that request.
+    const leaveIn =
+      run.trigger === RunTrigger.JiraChildStatus && scope?.mode === 'partial'
+        ? workflowTriggersOf(settings)[workflow]?.status
+        : undefined;
     await tx.cloudAgentRun.update({
       where: { id },
       data: {
@@ -205,6 +215,7 @@ export async function promoteQueuedRuns(
           // A run without an issue has nothing to move yet.
           jiraIssueId === null ? null : startedStatus,
           at,
+          leaveIn,
         ) as unknown as Prisma.InputJsonObject,
       },
     });
