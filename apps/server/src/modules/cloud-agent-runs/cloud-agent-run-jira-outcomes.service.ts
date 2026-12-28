@@ -339,6 +339,13 @@ export class CloudAgentRunJiraOutcomes {
         ]);
         return;
       }
+      if (queued.unlessIn && sameStatusName(target.status, queued.unlessIn)) {
+        const reason = `The issue is in ${queued.unlessIn}, so it was not moved to ${status}.`;
+        await this.settleTransition(run, event, { state: 'skipped', reason }, [
+          { type: ServerEventType.RunEvent, payload: { code: RunEventCode.TransitionSkipped, text: reason } },
+        ]);
+        return;
+      }
       if (sameStatusName(target.status, status)) {
         await this.settleTransition(run, event, { state: 'already_in_status' }, [
           {

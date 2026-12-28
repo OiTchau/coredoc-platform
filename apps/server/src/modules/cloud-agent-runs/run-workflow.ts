@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import {
   DeliveryKind,
   PhaseGate,
+  type ReleaseScope,
   RepositoryMode,
   WORKFLOW_ID_PATTERN,
   type WorkflowShape,
@@ -12,12 +13,22 @@ import type { AgentRunSettings, CloudAgentRun } from '../../generated/prisma/cli
 
 type RunWorkflow = Pick<CloudAgentRun, 'workflowShape'>;
 
-/** An issue of one of these types in this Jira status starts a run of the workflow. */
+const statusName = z.string().trim().min(1).max(255);
+const issueTypeNames = z.array(z.string().trim().min(1).max(255)).min(1).max(10);
+
+/**
+ * An issue of one of these types in this Jira status starts a run of the workflow. With `children`,
+ * a child issue of one of its types entering its status starts a run on the child's parent, which
+ * moves to `parentStatus` while children are left to release and to `status` when none is.
+ */
 export const WorkflowTriggersSchema = z.record(
   z.string().regex(WORKFLOW_ID_PATTERN),
   z.strictObject({
-    status: z.string().trim().min(1).max(255),
-    issueTypes: z.array(z.string().trim().min(1).max(255)).min(1).max(10),
+    status: statusName,
+    issueTypes: issueTypeNames,
+    children: z
+      .strictObject({ status: statusName, issueTypes: issueTypeNames, parentStatus: statusName.optional() })
+      .optional(),
   }),
 );
 export type WorkflowTrigger = z.infer<typeof WorkflowTriggersSchema>[string];
@@ -30,6 +41,13 @@ const StoredWorkflowTriggersSchema = z.record(
   z.object({
     status: z.string().min(1).max(255),
     issueTypes: z.array(z.string().min(1).max(255)).min(1).max(10),
+    children: z
+      .object({
+        status: z.string().min(1).max(255),
+        issueTypes: z.array(z.string().min(1).max(255)).min(1).max(10),
+        parentStatus: z.string().min(1).max(255).optional(),
+      })
+      .optional(),
     since: z.iso.datetime().optional(),
   }),
 );
@@ -49,15 +67,34 @@ export function storedWorkflowTriggers(
   at: Date,
 ): Record<string, StoredWorkflowTrigger> {
   return Object.fromEntries(
-    Object.entries(saved).map(([id, { status, issueTypes }]) => {
+    Object.entries(saved).map(([id, { status, issueTypes, children }]) => {
       const before = current[id];
+      const childrenOf = (trigger: WorkflowTrigger) =>
+        trigger.children
+          ? [trigger.children.status, trigger.children.issueTypes, trigger.children.parentStatus ?? null]
+          : null;
       const unchanged =
         before?.since !== undefined &&
         before.status === status &&
-        JSON.stringify(before.issueTypes) === JSON.stringify(issueTypes);
-      return [id, { status, issueTypes, since: unchanged ? before.since : at.toISOString() }];
+        JSON.stringify(before.issueTypes) === JSON.stringify(issueTypes) &&
+        JSON.stringify(childrenOf(before)) === JSON.stringify(childrenOf({ status, issueTypes, children }));
+      return [
+        id,
+        { status, issueTypes, ...(children ? { children } : {}), since: unchanged ? before.since : at.toISOString() },
+      ];
     }),
   );
+}
+
+/**
+ * The status a run a child's status started moves its issue to when it starts: the trigger's own
+ * status for a final review, `children.parentStatus` for a partial one. Null for a review of an
+ * issue without a parent, which names no stories: its own status is what started it.
+ */
+export function releaseStartedStatus(settings: TriggerSettings, workflow: string, scope: ReleaseScope | null) {
+  const trigger = workflowTriggersOf(settings)[workflow];
+  if (!trigger?.children || !scope || scope.issueKeys.length === 0) return null;
+  return scope.mode === 'final' ? trigger.status : (trigger.children.parentStatus ?? null);
 }
 
 /**

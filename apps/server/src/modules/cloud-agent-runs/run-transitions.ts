@@ -16,8 +16,8 @@ import {
   type RunFailureCode,
   RunPhase,
   RunStatus,
-  RunTrigger,
   ServerEventType,
+  STATUS_TRIGGERS,
   TurnState,
 } from './run-states.js';
 import { appendRunEvents, type NewRunEvent, type Tx } from './run-store.js';
@@ -26,6 +26,12 @@ import { issueStatusFor } from './run-workflow.js';
 const WAITING_STATUSES: readonly string[] = [RunStatus.AwaitingAnswer, RunStatus.AwaitingScopeAcceptance];
 /** What the member who started the run hears about in Slack. A run they cancelled is no news to them. */
 const SLACK_STATUSES: readonly string[] = [...WAITING_STATUSES, RunStatus.Done, RunStatus.Failed];
+
+/** The covered stories whose assignees the run's Slack notice has dealt with. */
+export function informedStories(run: Pick<CloudAgentRun, 'slackNotice'>): string[] {
+  const informed = (run.slackNotice as { informed?: unknown } | null)?.informed;
+  return Array.isArray(informed) ? informed.filter((key): key is string => typeof key === 'string') : [];
+}
 
 /** Every state-advancing write starts here; a run of another workspace is neither locked nor returned. */
 export async function lockRun(tx: Tx, workspaceId: string, runId: string): Promise<CloudAgentRun | null> {
@@ -47,6 +53,9 @@ export async function setRunStatus(
   const wasActive = run.activeSince !== null;
   const nowActive = !WAITING_STATUSES.includes(to) && !isTerminalRunStatus(to) && to !== RunStatus.Queued;
   const elapsed = wasActive ? Math.max(0, Math.floor((at.getTime() - run.activeSince!.getTime()) / 1000)) : 0;
+  const waitsUnwatched =
+    WAITING_STATUSES.includes(to) && STATUS_TRIGGERS.includes(run.trigger) && run.jiraIssueId !== null;
+  const slackNotice = { state: 'pending', attempts: 0, nextAttemptAt: at.toISOString() };
   const updated = await tx.cloudAgentRun.update({
     where: { id: run.id },
     data: {
@@ -55,11 +64,13 @@ export async function setRunStatus(
       activeSince: nowActive ? (wasActive ? run.activeSince : at) : null,
       waitingSince: WAITING_STATUSES.includes(to) ? at : null,
       // Nobody started a run a status started, so nobody watches it: Jira tells the issue's people it waits.
-      ...(WAITING_STATUSES.includes(to) && run.trigger === RunTrigger.JiraStatus && run.jiraIssueId !== null
+      ...(waitsUnwatched
         ? { jiraOutcome: queueWaitingComment(jiraOutcomeOf(run), at) as unknown as Prisma.InputJsonObject }
         : {}),
-      ...(SLACK_STATUSES.includes(to) && run.startedBy !== null
-        ? { slackNotice: { state: 'pending', attempts: 0, nextAttemptAt: at.toISOString() } }
+      ...(SLACK_STATUSES.includes(to) && run.startedBy !== null ? { slackNotice } : {}),
+      // Slack tells them too. The stories whose assignees already heard of this run are kept: they hear once.
+      ...(waitsUnwatched && run.startedBy === null
+        ? { slackNotice: { ...slackNotice, informed: informedStories(run) } }
         : {}),
       ...(isTerminalRunStatus(to) ? { finishedAt: at } : {}),
       ...data,

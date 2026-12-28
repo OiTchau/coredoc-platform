@@ -3,8 +3,11 @@ import { configFromEnv } from '../../config/app-config.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import type { CloudAgentRun } from '../../generated/prisma/client.js';
 import { SlackClient, SlackError } from '../../libs/slack/slack-client.js';
+import { JiraApiError, JiraAuthError, type JiraIssue, JiraNotFoundError } from '../delivery/jira-client.js';
 import { recordedPullRequests } from './cloud-agent-run-delivery.service.js';
+import { CloudAgentRunJiraConnector } from './cloud-agent-run-jira-connector.js';
 import { consultantIndexes, openSlotsOutside } from './cloud-agent-run-questions.service.js';
+import { releaseScopeOf } from './release-scope.js';
 import { runPageUrl } from './run-links.js';
 import {
   isTerminalRunStatus,
@@ -13,9 +16,10 @@ import {
   RunEventCode,
   RunStatus,
   ServerEventType,
+  STATUS_TRIGGERS,
 } from './run-states.js';
 import { appendRunEvents, CLOUD_AGENT_RUNS_CLOCK, type Clock, systemClock } from './run-store.js';
-import { lockRun } from './run-transitions.js';
+import { informedStories, lockRun } from './run-transitions.js';
 
 export const SLACK_NOTICES = 'SLACK_NOTICES';
 
@@ -38,6 +42,28 @@ interface SlackNotice {
   attempts: number;
   nextAttemptAt: string | null;
   reason?: string;
+  /** A run a Jira status started: the reminders its reporter got in this wait, after the first message. */
+  reminders?: number;
+  /** A run a Jira status started: the covered stories whose assignees were dealt with, kept across its waits. */
+  informed?: string[];
+}
+
+const REMIND_MS = 48 * 60 * 60_000;
+const MAX_REMINDERS = 3;
+
+/** For the reporter of the issue of a run a Jira status started. */
+const ISSUE_TEXTS: Record<string, string> = {
+  [RunStatus.AwaitingAnswer]: 'A Coredoc agent run on an issue you reported has questions and waits for answers:',
+  [RunStatus.AwaitingScopeAcceptance]:
+    'A Coredoc agent run on an issue you reported has a proposal and waits for a reviewer to accept it or send it back:',
+};
+/** For the assignee of a story such a run covers. */
+const INFORMED_TEXT = 'For your information: a Coredoc agent run reviews the release of an issue assigned to you:';
+
+/** The email Jira returns for a person, when it does: it withholds one the person keeps private. */
+function emailOf(person: unknown): string | null {
+  const email = (person as { emailAddress?: unknown } | null)?.emailAddress;
+  return typeof email === 'string' && email.includes('@') ? email : null;
 }
 
 const TEXTS: Record<string, string> = {
@@ -60,12 +86,25 @@ function slackFromEnv(): SlackNotices | null {
  * of the pull requests the server recorded for an ended run. Slack keeps no marker
  * to read back, so a send whose result was lost is repeated once its claim expires.
  */
+/**
+ * A refusal that concerns one story or one person: it is counted in the run's warning and the rest
+ * goes on. Everything else (a timeout, a rate limit, a server error) may pass, so the whole notice
+ * is tried again and nobody is marked as told who was not.
+ */
+function aboutOneRecipient(error: unknown): boolean {
+  if (error instanceof SlackError) return !error.transient;
+  // The issue's own read worked just before, so a refused read is about this story, not the connector.
+  if (error instanceof JiraAuthError) return true;
+  return error instanceof JiraApiError && error.status >= 400 && error.status < 500;
+}
+
 @Injectable()
 export class CloudAgentRunSlackNotices {
   private readonly logger = new Logger(CloudAgentRunSlackNotices.name);
 
   constructor(
     private readonly prisma: PrismaService,
+    private readonly jira: CloudAgentRunJiraConnector,
     @Optional() @Inject(SLACK_NOTICES) private readonly slack: SlackNotices | null = slackFromEnv(),
     @Optional() @Inject(CLOUD_AGENT_RUNS_CLOCK) private readonly now: Clock = systemClock,
   ) {}
@@ -106,11 +145,119 @@ export class CloudAgentRunSlackNotices {
   /** `claim` is this sweep's own: a wait that began since has another claim, and whoever holds that one sends it. */
   private async send(client: SlackClient, workspaceId: string, runId: string, claim: string): Promise<void> {
     const run = await this.prisma.cloudAgentRun.findFirst({ where: { id: runId, workspaceId } });
-    const text = run && TEXTS[run.status];
     const waiting = run && noticeOf(run);
-    if (!run?.startedBy || !text) return;
-    if (waiting?.state !== 'pending' || waiting.nextAttemptAt !== claim) return;
-    await this.settle(run, claim, await this.attempt(client, run, text));
+    if (!run || waiting?.state !== 'pending' || waiting.nextAttemptAt !== claim) return;
+    if (run.startedBy) {
+      const text = TEXTS[run.status];
+      if (text) await this.settle(run, claim, await this.attempt(client, run, text));
+      return;
+    }
+    if (!STATUS_TRIGGERS.includes(run.trigger) || run.jiraIssueId === null) return;
+    const text = ISSUE_TEXTS[run.status];
+    // The run ended with a reminder still due: there is no wait left to remind of.
+    if (!text) return this.settle(run, claim, { state: 'sent' });
+    const { patch, warnings } = await this.tellIssuePeople(client, run, run.jiraIssueId, text, waiting);
+    await this.settle(run, claim, patch, warnings);
+  }
+
+  /**
+   * A run a Jira status started has no member to tell: the issue's reporter is asked to act, again
+   * every two days of the same wait, and the assignee of each covered story hears of the run once.
+   * Each is found in Slack by the email Jira gives for them. The reporter is told last, so a retry
+   * after a failure repeats no message.
+   */
+  private async tellIssuePeople(
+    client: SlackClient,
+    run: CloudAgentRun,
+    jiraIssueId: string,
+    text: string,
+    notice: SlackNotice,
+  ): Promise<{ patch: Partial<SlackNotice>; warnings: string[] }> {
+    const informed = informedStories(run);
+    let unresolved = 0;
+    const warnings = () =>
+      unresolved
+        ? [
+            `The Slack message about this run was not sent to the assignee of ${unresolved} covered ${unresolved === 1 ? 'story' : 'stories'}: Jira gave no email for them, Slack has no user with it, or the message could not be sent.`,
+          ]
+        : [];
+    try {
+      const state = await this.jira.state(run.workspaceId);
+      if (state.status !== 'active') throw new Error('jira_connector_inactive');
+      const jira = this.jira.client(state.connector);
+      const runUrl = await runPageUrl(this.prisma, run.workspaceId, run.id);
+      const person = (issue: JiraIssue, field: 'reporter' | 'assignee') =>
+        (issue.fields as Record<string, unknown> | undefined)?.[field] ?? null;
+      const reporter = emailOf(person(await jira.getIssue(jiraIssueId, ['reporter']), 'reporter'));
+      // The assignees are read first and each is told once, of all their stories: a retry after a
+      // failure then finds those stories dealt with, and repeats no message.
+      const storiesOf = new Map<string, string[]>();
+      for (const key of (releaseScopeOf(run)?.issueKeys ?? []).filter((story) => !informed.includes(story))) {
+        let assignee: unknown;
+        try {
+          assignee = await jira
+            .getIssue(key, ['assignee'])
+            .then((story) => person(story, 'assignee'))
+            .catch((error) => {
+              // A story deleted since the run was created has nobody to tell.
+              if (error instanceof JiraNotFoundError) return null;
+              throw error;
+            });
+        } catch (error) {
+          if (!aboutOneRecipient(error)) throw error;
+          unresolved += 1;
+          informed.push(key);
+          continue;
+        }
+        const email = emailOf(assignee);
+        if (email && email !== reporter) storiesOf.set(email, [...(storiesOf.get(email) ?? []), key]);
+        else {
+          if (assignee && !email) unresolved += 1;
+          informed.push(key);
+        }
+      }
+      for (const [email, stories] of storiesOf) {
+        try {
+          const userId = await client.lookupUserByEmail(email);
+          if (userId) {
+            await client.postMessage(userId, [INFORMED_TEXT, stories.join(', '), runUrl].filter(Boolean).join(' '));
+          } else unresolved += stories.length;
+        } catch (error) {
+          if (!aboutOneRecipient(error)) throw error;
+          // Slack's refusal may be the app's own (a revoked token, a missing scope) and pass by the
+          // run's next wait, so these stories are not marked: their assignee is tried again then.
+          unresolved += stories.length;
+          continue;
+        }
+        informed.push(...stories);
+      }
+      const userId = reporter ? await client.lookupUserByEmail(reporter) : null;
+      if (!userId) {
+        const reason = 'Jira gave no email for the reporter of the issue, or Slack has no user with it.';
+        return { patch: { state: 'not_sent', informed, reason }, warnings: warnings() };
+      }
+      const questions = run.status === RunStatus.AwaitingAnswer ? await this.questionsWaiting(run) : null;
+      await client.postMessage(
+        userId,
+        [[text, run.issueKey, runUrl].filter(Boolean).join(' '), ...(questions ? [questions] : [])].join('\n'),
+      );
+      const reminders = (notice.reminders ?? -1) + 1;
+      const patch: Partial<SlackNotice> =
+        reminders < MAX_REMINDERS
+          ? {
+              state: 'pending',
+              attempts: 0,
+              reminders,
+              nextAttemptAt: new Date(this.now().getTime() + REMIND_MS).toISOString(),
+            }
+          : { state: 'sent', reminders };
+      return { patch: { ...patch, informed }, warnings: warnings() };
+    } catch (error) {
+      return {
+        patch: { ...this.failed(run, error, 'Jira or Slack could not be reached.'), informed },
+        warnings: warnings(),
+      };
+    }
   }
 
   private async attempt(client: SlackClient, run: CloudAgentRun, text: string): Promise<Partial<SlackNotice>> {
@@ -134,13 +281,18 @@ export class CloudAgentRunSlackNotices {
       await client.postMessage(userId, lines.join('\n'));
       return { state: 'sent' };
     } catch (error) {
-      const attempts = (noticeOf(run)?.attempts ?? 0) + 1;
-      const slack = error instanceof SlackError ? error : null;
-      // Server-written apart from Slack's own error code, which the client restricts to [a-z_].
-      const reason = slack && !slack.transient ? `Slack refused it (${slack.code}).` : 'Slack could not be reached.';
-      if ((slack && !slack.transient) || attempts >= MAX_ATTEMPTS) return { state: 'not_sent', attempts, reason };
-      return { attempts, reason, nextAttemptAt: new Date(this.now().getTime() + RETRY_MS).toISOString() };
+      return this.failed(run, error, 'Slack could not be reached.');
     }
+  }
+
+  /** Tried again in a minute, five times at most; a refusal by Slack is final. */
+  private failed(run: CloudAgentRun, error: unknown, unreachable: string): Partial<SlackNotice> {
+    const attempts = (noticeOf(run)?.attempts ?? 0) + 1;
+    const slack = error instanceof SlackError ? error : null;
+    // Server-written apart from Slack's own error code, which the client restricts to [a-z_].
+    const reason = slack && !slack.transient ? `Slack refused it (${slack.code}).` : unreachable;
+    if ((slack && !slack.transient) || attempts >= MAX_ATTEMPTS) return { state: 'not_sent', attempts, reason };
+    return { attempts, reason, nextAttemptAt: new Date(this.now().getTime() + RETRY_MS).toISOString() };
   }
 
   /** Counts only: how many questions have no saved answer, by who answers them. Null when none is left. */
@@ -164,20 +316,46 @@ export class CloudAgentRunSlackNotices {
   }
 
   /** Dropped when the run waited or ended anew since the claim: that wrote a notice of its own, without this claim. */
-  private async settle(run: CloudAgentRun, claim: string, patch: Partial<SlackNotice>): Promise<void> {
+  private async settle(
+    run: CloudAgentRun,
+    claim: string,
+    patch: Partial<SlackNotice>,
+    warnings: string[] = [],
+  ): Promise<void> {
     const at = this.now();
     await this.prisma.$transaction(async (tx) => {
       const locked = await lockRun(tx, run.workspaceId, run.id);
       const current = locked && noticeOf(locked);
-      if (!locked || current?.state !== 'pending' || current.nextAttemptAt !== claim) return;
+      if (!locked || !current) return;
+      if (current.state !== 'pending' || current.nextAttemptAt !== claim) {
+        // The wait changed while the messages went out. The stories already told stay told, or the
+        // notice of the new wait would tell their assignees again.
+        if (patch.informed?.length) {
+          const informed = [...new Set([...(current.informed ?? []), ...patch.informed])];
+          await tx.cloudAgentRun.update({ where: { id: locked.id }, data: { slackNotice: { ...current, informed } } });
+        }
+        // Those stories are not tried again, so what went wrong with them is said now or never.
+        if (warnings.length) {
+          await appendRunEvents(
+            tx,
+            { workspaceId: locked.workspaceId, runId: locked.id },
+            warnings.map((text) => ({ type: ServerEventType.RunEvent, payload: { code: RunEventCode.Warning, text } })),
+            at,
+          );
+        }
+        return;
+      }
       const waiting: SlackNotice = { ...current, nextAttemptAt: null, ...patch };
       await tx.cloudAgentRun.update({ where: { id: locked.id }, data: { slackNotice: { ...waiting } } });
-      if (waiting.state === 'not_sent') {
-        const text = `The Slack message about this run was not sent: ${waiting.reason}`;
+      const texts = [
+        ...warnings,
+        ...(waiting.state === 'not_sent' ? [`The Slack message about this run was not sent: ${waiting.reason}`] : []),
+      ];
+      if (texts.length) {
         await appendRunEvents(
           tx,
           { workspaceId: locked.workspaceId, runId: locked.id },
-          [{ type: ServerEventType.RunEvent, payload: { code: RunEventCode.Warning, text } }],
+          texts.map((text) => ({ type: ServerEventType.RunEvent, payload: { code: RunEventCode.Warning, text } })),
           at,
         );
       }

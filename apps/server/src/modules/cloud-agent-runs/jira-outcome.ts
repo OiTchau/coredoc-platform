@@ -25,6 +25,8 @@ export interface StatusTransitionOutcome {
   attempts: number;
   nextAttemptAt: string | null;
   reason?: string | null;
+  /** The issue is left alone when it is in this status by the time the transition is applied. */
+  unlessIn?: string;
 }
 
 export interface RunJiraOutcome {
@@ -52,9 +54,16 @@ export function queueStatusTransition(
   event: StatusEvent,
   status: string | null | undefined,
   at: Date,
+  unlessIn?: string,
 ): RunJiraOutcome {
   if (!status || outcome.transitions?.[event]) return outcome;
-  const queued: StatusTransitionOutcome = { status, state: 'pending', attempts: 0, nextAttemptAt: at.toISOString() };
+  const queued: StatusTransitionOutcome = {
+    status,
+    state: 'pending',
+    attempts: 0,
+    nextAttemptAt: at.toISOString(),
+    ...(unlessIn ? { unlessIn } : {}),
+  };
   return { ...outcome, transitions: { ...outcome.transitions, [event]: queued } };
 }
 

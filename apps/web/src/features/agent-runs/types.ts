@@ -53,6 +53,8 @@ export type WorkflowAccess = { minRole: 'member' | 'admin' } | { members: string
 export interface WorkflowTrigger {
   status: string;
   issueTypes: string[];
+  /** A child issue of one of these types in this status starts a run on its parent, which moves to `parentStatus`. */
+  children?: { status: string; issueTypes: string[]; parentStatus?: string };
 }
 
 /** A workflow the workspace's runners advertise; `startable` and `reason` are for the calling member. */
@@ -100,7 +102,7 @@ export interface AgentRun {
   workflow: RunWorkflow;
   status: RunStatus;
   phase: TurnKind;
-  trigger: 'jira_label' | 'jira_status' | 'manual' | 'rerun';
+  trigger: 'jira_label' | 'jira_status' | 'jira_child' | 'manual' | 'rerun';
   startedBy: string | null;
   previousRunId: string | null;
   /** Shared by the runs of one piece of work: those of one issue, and a re-run and its original. */
@@ -174,6 +176,10 @@ export interface AgentRunSpec {
   intentReviewResult?: {
     decisions: Array<{ decisionIndex: number; itemId: string; outcome: string; error?: { message: string } }>;
   } | null;
+  /** Product rules whose delivery accepting this version records; a title only for a reader who may see the rule. */
+  intentDelivery?: { items: Array<{ id: string; title?: string }> } | null;
+  /** What the acceptance recorded; `refused` says why nothing was. */
+  intentDeliveryResult?: { delivered: string[]; skipped: string[]; refused?: string } | null;
   proposedAt: string;
   /** The email of the person who wrote this version by editing the one before; null or absent when the agent wrote it. */
   authoredBy?: string | null;

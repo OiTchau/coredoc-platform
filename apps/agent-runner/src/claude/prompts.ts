@@ -253,6 +253,11 @@ export function runPreamble(turn: TurnAssignment, entrySkill?: string, methodOwn
   return [
     run.issueKey ? `# Coredoc agent run for Jira issue ${run.issueKey}` : `# Coredoc agent run: ${turn.workflow.title}`,
     `Phase: ${turn.turn.kind}. Questions policy: ${run.questionsPolicy}. Scope acceptance: ${run.scopeAcceptancePolicy}.`,
+    ...(run.releaseScope
+      ? [
+          `Release scope: ${run.releaseScope.mode}${run.releaseScope.issueKeys.length ? `, stories ${run.releaseScope.issueKeys.join(', ')}` : ''}.`,
+        ]
+      : []),
     ...(entrySkill
       ? [
           `Start by invoking the skill ${entrySkill} with the Skill tool and follow it; ${runControl} is refused until you have.`,

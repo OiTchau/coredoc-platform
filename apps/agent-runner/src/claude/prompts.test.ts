@@ -163,6 +163,20 @@ describe('the rule about the machine', () => {
   });
 });
 
+describe('the release scope of a run', () => {
+  it('is stated with its mode and its stories, and left out of a run that has none', () => {
+    const base = assignment();
+    const partial = assignment({
+      run: { ...base.run, releaseScope: { mode: 'partial', issueKeys: ['PROJ-2', 'PROJ-3'] } },
+    });
+    const whole = assignment({ run: { ...base.run, releaseScope: { mode: 'final', issueKeys: [] } } });
+
+    expect(runPreamble(partial).split('\n')).toContain('Release scope: partial, stories PROJ-2, PROJ-3.');
+    expect(runPreamble(whole).split('\n')).toContain('Release scope: final.');
+    expect(runPreamble(base)).not.toContain('Release scope');
+  });
+});
+
 describe('the documents of the change’s earlier runs', () => {
   const from = {
     workflowTitle: 'PRD writer',

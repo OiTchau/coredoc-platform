@@ -1116,6 +1116,7 @@ describe.skipIf(!TEST_DATABASE_URL)('cloud agent runs: workflows (PostgreSQL int
     });
 
     afterAll(async () => {
+      await prisma.intentReleaseEvent.deleteMany({ where: { workspaceId } });
       await prisma.intentAuthorityTransition.deleteMany({ where: { workspaceId } });
       await prisma.intentItem.deleteMany({ where: { workspaceId } });
       await prisma.intentDomain.deleteMany({ where: { workspaceId } });
@@ -1335,6 +1336,69 @@ describe.skipIf(!TEST_DATABASE_URL)('cloud agent runs: workflows (PostgreSQL int
 
       await act(run.id, 'specs/1/accept', ADMIN).expect(200);
       expect(await authorityOf(guarded)).toBe('accepted');
+    });
+
+    it('a proposal that names rules to deliver has their delivery recorded once by the person who accepts it, for the rules accepted by then and not yet in effect', async () => {
+      const rules = await advertise([DEFAULT_WORKFLOW, X, THREE, RULES]);
+      await prisma.workspace.update({ where: { id: workspaceId }, data: { intentEnabled: false } });
+      const [shipped, undecided] = [await candidate(`br-shipped-${RUN}`), await candidate(`br-undecided-${RUN}`)];
+      const deliveries = () =>
+        prisma.intentReleaseEvent.findMany({ where: { workspaceId, deliveredRef: { not: null } } });
+      const { body: run } = await start({ workflow: 'rules' }).expect(201);
+      const turn = await claimTurn(rules);
+      const proposed = {
+        ...proposal,
+        repositories: [],
+        intentReview: { authorizingSource: source, decisions: [decision(shipped, 'accept')] },
+      };
+
+      const unknown = await turnCall(turn, 'propose-scope', {
+        ...proposed,
+        intentDelivery: { itemIds: [shipped, `br-none-${RUN}`] },
+      }).expect(200);
+      expect(unknown.body).toMatchObject({
+        accepted: false,
+        errors: [expect.stringContaining(`no intent item "br-none-${RUN}"`)],
+      });
+
+      await turnCall(turn, 'propose-scope', {
+        ...proposed,
+        intentDelivery: { itemIds: [shipped, undecided] },
+      }).expect(200);
+      await complete(turn).expect(200);
+
+      // Intent is off for the workspace, so this member may not review it: nothing is decided or delivered.
+      await act(run.id, 'specs/1/accept', MEMBER).expect(403);
+      expect(await deliveries()).toEqual([]);
+      await prisma.workspace.update({ where: { id: workspaceId }, data: { intentEnabled: true } });
+      expect((await detail(run.id)).latestSpec.intentDelivery.items).toEqual([
+        { id: shipped, title: `Rule ${shipped}` },
+        { id: undecided, title: `Rule ${undecided}` },
+      ]);
+
+      await act(run.id, 'specs/1/accept', MEMBER).expect(200);
+
+      // The rule the same acceptance accepted is delivered; the one still a candidate is not.
+      const [delivery, ...more] = await deliveries();
+      expect(more).toEqual([]);
+      expect(delivery).toMatchObject({ kind: 'release', recordedBy: MEMBER.id, data: { included: [shipped] } });
+      expect((await detail(run.id)).latestSpec.intentDeliveryResult).toEqual({
+        delivered: [shipped],
+        skipped: [undecided],
+      });
+
+      // The acceptance is lost after the delivery was recorded, and made again: nothing is delivered twice.
+      await prisma.cloudAgentRunTurn.updateMany({
+        where: { runId: run.id, state: 'queued' },
+        data: { state: 'abandoned' },
+      });
+      await prisma.cloudAgentRunSpecVersion.updateMany({ where: { runId: run.id }, data: { status: 'proposed' } });
+      await prisma.cloudAgentRun.update({
+        where: { id: run.id },
+        data: { status: 'awaiting_scope_acceptance', phase: 'decide' },
+      });
+      await act(run.id, 'specs/1/accept', ADMIN).expect(200);
+      expect(await deliveries()).toHaveLength(1);
     });
   });
 

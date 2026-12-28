@@ -1745,8 +1745,10 @@ model CloudAgentRun {
   displayTitle           String?   @map("display_title") @db.VarChar(255)
   /// Plain column: connectors can be deleted, runs are never-deleted human records.
   jiraConnectorId        String?   @map("jira_connector_id") @db.Uuid
-  /// `jira_label`, `manual` or `rerun`.
+  /// `jira_label`, `jira_status`, `jira_child`, `manual` or `rerun`.
   trigger                String    @db.VarChar(16)
+  /// What a release review covers, `{ mode, issueKeys }`, fixed at creation; null for every other run.
+  releaseScope           Json?     @map("release_scope") @db.JsonB
   startedBy              String?   @map("started_by") @db.VarChar(256)
   previousRunId          String?   @map("previous_run_id") @db.Uuid
   /// Groups the runs of one piece of work: the runs of one issue, a re-run and its original, and

@@ -85,6 +85,7 @@ import {
   type Report,
   type ReportCaps,
 } from './report-limits.js';
+import { releaseScopeOf } from './release-scope.js';
 import { checkRunOwnerAndConnectors } from './run-checks.js';
 import { issueTitleColumn } from './run-queue.js';
 import { failIfBudgetSpent, spendBudgetFailure } from './run-budget.js';
@@ -417,6 +418,7 @@ export class CloudAgentTurnService {
           scopeAcceptancePolicy: fromColumn(ScopeAcceptancePolicy, run.scopeAcceptancePolicy),
           model: run.model,
           notes: run.notes,
+          releaseScope: releaseScopeOf(run),
           // A delivery turn runs no session; the field is required, so it carries the first phase's.
           sessionId: (sessionIdOf(run, claimed.kind) ?? sessionIdOf(run, firstPhase(workflowOf(run))))!,
           remainingSpendUsd: Math.max(0, run.maxSpendUsd - run.spendUsd),
@@ -562,7 +564,11 @@ export class CloudAgentTurnService {
         ];
         if (errors.length) return { accepted: false, errors, stop: false };
         const intent = await this.scope.intentReviewSubjects(tx, run.workspaceId, proposal);
-        if (intent.errors.length) return { accepted: false, errors: intent.errors, stop: false };
+        const intentErrors = [
+          ...intent.errors,
+          ...(await this.scope.intentDeliveryErrors(tx, run.workspaceId, proposal)),
+        ];
+        if (intentErrors.length) return { accepted: false, errors: intentErrors, stop: false };
         const version = await this.scope.saveDraft(tx, run, turn.id, proposal, this.now(), intent.subjects);
         return { accepted: true, version, stop: false };
       },

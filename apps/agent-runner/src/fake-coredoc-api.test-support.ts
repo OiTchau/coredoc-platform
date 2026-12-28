@@ -46,6 +46,7 @@ export function assignment(overrides: Partial<TurnAssignment> = {}): TurnAssignm
       scopeAcceptancePolicy: ScopeAcceptancePolicy.Required,
       model: null,
       notes: null,
+      releaseScope: null,
       sessionId: randomUUID(),
       remainingSpendUsd: 25,
       priorSessionSpendUsd: 0,

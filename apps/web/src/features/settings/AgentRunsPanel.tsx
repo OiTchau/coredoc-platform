@@ -511,22 +511,53 @@ function WorkflowAccessField({
 }
 
 /** The form's copy of a trigger: the issue types as typed, split when the settings are saved. */
-type TriggerDraft = { status: string; issueTypes: string };
+type TriggerDraft = {
+  status: string;
+  issueTypes: string;
+  /** Empty when no child issue starts the workflow. */
+  childStatus: string;
+  childTypes: string;
+  /** Empty when the parent stays in its status. */
+  parentStatus: string;
+};
 
 function triggerDrafts(triggers: AgentRunSettings['workflowTriggers'] | undefined): Record<string, TriggerDraft> {
   return Object.fromEntries(
     Object.entries(triggers ?? {}).map(([id, trigger]) => [
       id,
-      { status: trigger.status, issueTypes: trigger.issueTypes.join(', ') },
+      {
+        status: trigger.status,
+        issueTypes: trigger.issueTypes.join(', '),
+        childStatus: trigger.children?.status ?? '',
+        childTypes: trigger.children?.issueTypes.join(', ') ?? '',
+        parentStatus: trigger.children?.parentStatus ?? '',
+      },
     ]),
   );
 }
 
-const issueTypesOf = (draft: TriggerDraft) =>
-  draft.issueTypes
+const typesOf = (typed: string) =>
+  typed
     .split(',')
     .map((type) => type.trim())
     .filter(Boolean);
+const issueTypesOf = (draft: TriggerDraft) => typesOf(draft.issueTypes);
+
+function triggerOf(draft: TriggerDraft): AgentRunSettings['workflowTriggers'][string] {
+  return {
+    status: draft.status,
+    issueTypes: issueTypesOf(draft),
+    ...(draft.childStatus
+      ? {
+          children: {
+            status: draft.childStatus,
+            issueTypes: typesOf(draft.childTypes),
+            ...(draft.parentStatus ? { parentStatus: draft.parentStatus } : {}),
+          },
+        }
+      : {}),
+  };
+}
 
 function WorkflowTriggersField({
   wsId,
@@ -551,7 +582,9 @@ function WorkflowTriggersField({
       <legend className="text-[13px] text-ink-3">Start a workflow when an issue reaches a Jira status</legend>
       <p className="text-[12.5px] text-ink-4">
         Checked every minute, once per issue. Such a run always waits for a person to accept its proposal, and the
-        statuses above never move its issue.
+        statuses above never move its issue. With a status for child issues, each child that reaches it starts a run on
+        its parent for the children not yet reviewed; the parent moves to the status chosen for it, and to the
+        workflow’s own status once no child is left.
       </p>
       {[
         ...(workflows.data ?? []).map(({ id, title }) => ({ id, title })),
@@ -561,7 +594,8 @@ function WorkflowTriggersField({
           .map((id) => ({ id, title: `${id} (no runner advertises it)` })),
       ].map((workflow) => {
         const draft = value[workflow.id];
-        const options = draft && !known.includes(draft.status) ? [draft.status, ...known] : known;
+        const withSaved = (status: string) => (status && !known.includes(status) ? [status, ...known] : known);
+        const options = withSaved(draft?.status ?? '');
         return (
           <div key={workflow.id} className="flex flex-wrap items-center gap-2">
             <span className="min-w-[160px] text-[13px] font-medium text-ink-2">{workflow.title}</span>
@@ -570,7 +604,19 @@ function WorkflowTriggersField({
               aria-label={`Status that starts ${workflow.title}`}
               value={draft?.status ?? ''}
               onValueChange={(status) =>
-                set(workflow.id, status ? { status, issueTypes: draft?.issueTypes ?? 'Epic' } : undefined)
+                set(
+                  workflow.id,
+                  status
+                    ? {
+                        issueTypes: 'Epic',
+                        childStatus: '',
+                        childTypes: '',
+                        parentStatus: '',
+                        ...draft,
+                        status,
+                      }
+                    : undefined,
+                )
               }
             >
               <option value="">Not started by a status</option>
@@ -588,6 +634,49 @@ function WorkflowTriggersField({
                 value={draft.issueTypes}
                 onChange={(event) => set(workflow.id, { ...draft, issueTypes: event.target.value })}
               />
+            )}
+            {draft && (
+              <div className="flex basis-full flex-wrap items-center gap-2 pl-[168px]">
+                <Select
+                  className="w-auto min-w-[180px]"
+                  aria-label={`Status of a child issue that starts ${workflow.title}`}
+                  value={draft.childStatus}
+                  onValueChange={(childStatus) =>
+                    set(workflow.id, { ...draft, childStatus, childTypes: draft.childTypes || 'Story' })
+                  }
+                >
+                  <option value="">Not started by child issues</option>
+                  {withSaved(draft.childStatus).map((status) => (
+                    <option key={status} value={status}>
+                      {status}
+                    </option>
+                  ))}
+                </Select>
+                {draft.childStatus && (
+                  <>
+                    <Input
+                      className="w-auto min-w-[180px]"
+                      aria-label={`Child issue types that start ${workflow.title}`}
+                      placeholder="Story"
+                      value={draft.childTypes}
+                      onChange={(event) => set(workflow.id, { ...draft, childTypes: event.target.value })}
+                    />
+                    <Select
+                      className="w-auto min-w-[180px]"
+                      aria-label={`Status the parent moves to while ${workflow.title} reviews part of it`}
+                      value={draft.parentStatus}
+                      onValueChange={(parentStatus) => set(workflow.id, { ...draft, parentStatus })}
+                    >
+                      <option value="">The parent stays in its status</option>
+                      {withSaved(draft.parentStatus).map((status) => (
+                        <option key={status} value={status}>
+                          {status}
+                        </option>
+                      ))}
+                    </Select>
+                  </>
+                )}
+              </div>
             )}
           </div>
         );
@@ -608,10 +697,10 @@ function SettingsForm({ wsId, settings }: { wsId: string; settings: AgentRunSett
   );
   const [triggerLabel, setTriggerLabel] = useState(settings.triggerLabel);
   const [triggers, setTriggers] = useState(() => triggerDrafts(settings.workflowTriggers));
-  const noIssueType = Object.values(triggers).some((draft) => issueTypesOf(draft).length === 0);
-  const workflowTriggers = Object.fromEntries(
-    Object.entries(triggers).map(([id, draft]) => [id, { status: draft.status, issueTypes: issueTypesOf(draft) }]),
+  const noIssueType = Object.values(triggers).some(
+    (draft) => issueTypesOf(draft).length === 0 || (draft.childStatus !== '' && typesOf(draft.childTypes).length === 0),
   );
+  const workflowTriggers = Object.fromEntries(Object.entries(triggers).map(([id, draft]) => [id, triggerOf(draft)]));
   const triggersChanged = JSON.stringify(workflowTriggers) !== JSON.stringify(settings.workflowTriggers ?? {});
   const [statuses, setStatuses] = useState<StatusValues>({
     startedStatus: settings.startedStatus,

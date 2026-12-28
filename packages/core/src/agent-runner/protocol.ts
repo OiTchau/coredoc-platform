@@ -409,6 +409,13 @@ const ChangeDocumentSchema = z.object({
   relation: z.enum(['change', 'epic', 'sibling']).default('change'),
 });
 
+/** `partial` covers only the listed stories of the run's issue; `final` covers the whole issue. */
+export const ReleaseScopeSchema = z.object({
+  mode: z.enum(['partial', 'final']),
+  issueKeys: z.array(z.string()),
+});
+export type ReleaseScope = z.infer<typeof ReleaseScopeSchema>;
+
 export const TurnAssignmentSchema = z.object({
   turn: z.object({
     id: z.uuid(),
@@ -434,6 +441,8 @@ export const TurnAssignmentSchema = z.object({
     model: z.string().nullable(),
     /** What the person who started the run wrote for the agent; absent from older servers. */
     notes: z.string().nullable().default(null),
+    /** What a release review covers, fixed when the run was created; null for every other run and from older servers. */
+    releaseScope: ReleaseScopeSchema.nullable().default(null),
     sessionId: z.uuid(),
     remainingSpendUsd: z.number(),
     /** The SDK reports a resumed session's cost cumulatively, so a turn's spend is the result's total minus this. */
@@ -742,6 +751,11 @@ export const ProposeScopeRequestSchema = z.object({
       decisions: z.array(z.record(z.string(), z.unknown())).min(1).max(50),
     })
     .optional(),
+  /**
+   * Product rules this release puts into production. Accepting the proposal records their delivery, as
+   * the person who accepts it; only a workflow that grants `intent: write` may send them.
+   */
+  intentDelivery: z.object({ itemIds: z.array(z.string().trim().min(1).max(255)).min(1).max(200) }).optional(),
   /** A run on an epic only: its stories, what each builds on and the proposed repositories it touches. */
   stories: z
     .array(

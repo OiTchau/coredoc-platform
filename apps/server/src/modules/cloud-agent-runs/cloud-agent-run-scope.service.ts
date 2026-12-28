@@ -4,8 +4,10 @@ import { INTENT_CONFIG, type IntentConfig, configFromEnv } from '../../config/ap
 import { PrismaService } from '../../database/prisma.service.js';
 import type { CloudAgentRun, CloudAgentRunSpecVersion, Prisma } from '../../generated/prisma/client.js';
 import { INTENT_REVIEWER_ROLES } from '../../mcp/intent-auth.js';
+import { IntentErrorCode, IntentPublicException } from '../intent/contract/index.js';
 import { visibleItems } from '../intent/intent-access.js';
 import { isIntentEnabled } from '../intent/intent-enabled.guard.js';
+import { IntentReleaseService } from '../intent/intent-release.service.js';
 import { IntentReviewOutcome } from '../intent/intent-review.plan.js';
 import { IntentReviewService } from '../intent/intent-review.service.js';
 import {
@@ -122,12 +124,31 @@ export interface SpecContent {
   intentReview?: ProposedIntentReview & { subjects: IntentReviewSubject[] };
   /** Set once, by the acceptance that made them. */
   intentReviewResult?: AppliedIntentReview;
+  /** Product rules whose delivery accepting this version records, as the person who accepts it. */
+  intentDelivery?: { itemIds: string[] };
+  /** Set once, by the acceptance that recorded it. */
+  intentDeliveryResult?: AppliedIntentDelivery;
   /** A result's document only: the images it shows, each held in object storage under the run and its hash. */
   images?: DocumentImage[];
   /** A proposal of a run on an epic only. */
   stories?: ProposeScope['stories'];
   /** A proposal of a run on a story of an epic only. */
   epicDeviations?: ProposeScope['epicDeviations'];
+}
+
+/**
+ * What accepting the proposal did with the rules it named for delivery. `skipped` were not accepted
+ * rules at that moment, or were delivered already; `refused` says why nothing was recorded.
+ */
+export interface AppliedIntentDelivery {
+  delivered: string[];
+  skipped: string[];
+  refused?: string;
+}
+
+/** One delivery per run and proposal version: a repeated accept replays it instead of recording twice. */
+function deliveryKey(runId: string, version: number): string {
+  return `agent-run:${runId}:proposal-${version}:delivery`;
 }
 
 /** The content of a version that is a document and proposes nothing. */
@@ -171,6 +192,9 @@ export interface EligibleRepositories {
   resolved: Map<string, ResolvedRepository>;
 }
 
+/** How often a delivery is read and recorded while other releases keep moving the ledger's head. */
+const DELIVERY_ATTEMPTS = 3;
+
 @Injectable()
 export class CloudAgentRunScopeService {
   private readonly githubFactory: GithubClientFactory;
@@ -179,6 +203,7 @@ export class CloudAgentRunScopeService {
     private readonly prisma: PrismaService,
     private readonly repositories: GithubRepositoryResolver,
     private readonly intentReview: IntentReviewService,
+    private readonly intentRelease: IntentReleaseService,
     @Optional() @Inject(CLOUD_AGENT_RUNS_CLOCK) private readonly now: Clock = systemClock,
     @Optional() @Inject(GITHUB_CLIENT_FACTORY) githubFactory?: GithubClientFactory,
     @Optional() @Inject(INTENT_CONFIG) private readonly intent: IntentConfig = configFromEnv().intent,
@@ -260,6 +285,9 @@ export class CloudAgentRunScopeService {
         const parsed = parseProposedIntentReview(proposal.intentReview);
         if ('errors' in parsed) errors.push(...parsed.errors);
       }
+    }
+    if (proposal.intentDelivery && !context.intentWrite) {
+      errors.push('This workflow does not grant intent write; propose without intentDelivery.');
     }
     const keys = proposal.repositories.map((repository) => repository.key);
     if (!context.usesRepositories && keys.length) errors.push('This workflow uses no repositories; propose none.');
@@ -354,6 +382,15 @@ export class CloudAgentRunScopeService {
     return { subjects: errors.length ? [] : rows, errors };
   }
 
+  /** A delivery names rules that exist; whether each is accepted and undelivered is decided at acceptance. */
+  async intentDeliveryErrors(tx: Tx, workspaceId: string, proposal: ProposeScope): Promise<string[]> {
+    const named = proposal.intentDelivery?.itemIds ?? [];
+    if (named.length === 0) return [];
+    const rows = await tx.intentItem.findMany({ where: { workspaceId, id: { in: named } }, select: { id: true } });
+    const known = new Set(rows.map((row) => row.id));
+    return named.filter((id) => !known.has(id)).map((id) => `intentDelivery: there is no intent item "${id}".`);
+  }
+
   /** Replaces an earlier draft of the same turn. */
   async saveDraft(
     tx: Tx,
@@ -382,6 +419,7 @@ export class CloudAgentRunScopeService {
     // `validate` passed, so the decisions parse.
     const proposed = proposal.intentReview ? parseProposedIntentReview(proposal.intentReview) : null;
     if (proposed && 'review' in proposed) content.intentReview = { ...proposed.review, subjects: intentSubjects };
+    if (proposal.intentDelivery) content.intentDelivery = { itemIds: [...new Set(proposal.intentDelivery.itemIds)] };
     content.repositories.sort((a, b) => a.mergeOrder - b.mergeOrder);
     const data = {
       title: proposal.title,
@@ -484,8 +522,9 @@ export class CloudAgentRunScopeService {
       run.scopeAcceptancePolicy === ScopeAcceptancePolicy.Automatic &&
       content.repositories.every((repository) => repository.eligible) &&
       content.candidates.length === 0 &&
-      // Review decisions on intent are a person's to make: nothing accepts them automatically.
-      !content.intentReview;
+      // Review decisions on intent, and its delivery, are a person's to make: nothing accepts them automatically.
+      !content.intentReview &&
+      !content.intentDelivery;
     if (automatic) {
       await this.accept(tx, run, published, null, at, [proposedEvent]);
     } else {
@@ -573,33 +612,59 @@ export class CloudAgentRunScopeService {
     actor: { id: string; role: string | undefined },
   ) {
     const editedFrom = spec.version === reviewed ? undefined : reviewed;
-    const proposed = (spec.content as unknown as SpecContent).intentReview;
-    const applied = proposed ? await this.applyIntentReview(run, reviewed, actor, proposed) : null;
-    if (!applied) return this.accept(tx, run, spec, actor.id, this.now(), [], editedFrom);
-    const content = { ...(spec.content as unknown as SpecContent), intentReviewResult: applied };
+    const { intentReview: proposed, intentDelivery: delivery } = spec.content as unknown as SpecContent;
+    if (!proposed && !delivery) return this.accept(tx, run, spec, actor.id, this.now(), [], editedFrom);
+    const reviewer = await this.intentReviewer(run, actor, [
+      ...(proposed?.subjects.map((subject) => subject.id) ?? []),
+      ...(delivery?.itemIds ?? []),
+    ]);
+    const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    const content = { ...(spec.content as unknown as SpecContent) };
+    if (proposed) {
+      const applied = await this.intentReview.review(
+        run.workspaceId,
+        reviewer,
+        intentReviewInput(run, reviewed, proposed),
+      );
+      content.intentReviewResult = { decisions: applied.decisions };
+      const refused = applied.decisions.filter((decision) => decision.outcome === IntentReviewOutcome.Refused);
+      events.push({
+        type: ServerEventType.RunEvent,
+        payload: {
+          code: refused.length ? RunEventCode.Warning : RunEventCode.IntentReviewed,
+          text: refused.length
+            ? `Product intent: ${applied.decisions.length - refused.length} of ${applied.decisions.length} review decisions were made; ${refused.length} refused (${refused.map((decision) => decision.itemId).join(', ')}).`
+            : `Product intent: ${applied.decisions.length} review decisions were made.`,
+        },
+      });
+    }
+    if (delivery) {
+      // After the review: a rule the same proposal accepts is delivered by it.
+      const applied = await this.recordIntentDelivery(run, reviewed, reviewer, delivery.itemIds);
+      content.intentDeliveryResult = applied;
+      events.push({
+        type: ServerEventType.RunEvent,
+        payload: {
+          code: applied.refused ? RunEventCode.Warning : RunEventCode.IntentReviewed,
+          text: applied.refused
+            ? `Product intent: the delivery of ${delivery.itemIds.join(', ')} was not recorded. ${applied.refused}`
+            : `Product intent: ${applied.delivered.length} rules were recorded as delivered; ${applied.skipped.length} were skipped as not accepted or delivered already.`,
+        },
+      });
+    }
     const recorded = await tx.cloudAgentRunSpecVersion.update({
       where: { id: spec.id },
       data: { content: content as unknown as Prisma.InputJsonObject },
     });
-    const refused = applied.decisions.filter((decision) => decision.outcome === IntentReviewOutcome.Refused);
-    const reviewedEvent = {
-      type: ServerEventType.RunEvent,
-      payload: {
-        code: refused.length ? RunEventCode.Warning : RunEventCode.IntentReviewed,
-        text: refused.length
-          ? `Product intent: ${applied.decisions.length - refused.length} of ${applied.decisions.length} review decisions were made; ${refused.length} refused (${refused.map((decision) => decision.itemId).join(', ')}).`
-          : `Product intent: ${applied.decisions.length} review decisions were made.`,
-      },
-    };
-    await this.accept(tx, run, recorded, actor.id, this.now(), [reviewedEvent], editedFrom);
+    await this.accept(tx, run, recorded, actor.id, this.now(), events, editedFrom);
   }
 
-  private async applyIntentReview(
+  /** The accepting member as an intent reviewer who sees every rule the proposal names, or a refusal of the whole acceptance. */
+  private async intentReviewer(
     run: CloudAgentRun,
-    version: number,
     actor: { id: string; role: string | undefined },
-    proposed: ProposedIntentReview & { subjects: IntentReviewSubject[] },
-  ): Promise<AppliedIntentReview> {
+    named: string[],
+  ): Promise<{ id: string; role: string }> {
     const role = actor.role;
     const reviewer = role !== undefined && (INTENT_REVIEWER_ROLES as readonly string[]).includes(role);
     if (!reviewer || !(await isIntentEnabled(this.prisma, run.workspaceId, role, this.intent))) {
@@ -611,23 +676,70 @@ export class CloudAgentRunScopeService {
     }
     // A rule of a domain withheld from this member does not exist for them: they cannot decide it,
     // and a proposal is accepted whole or not at all on that account.
-    const named = proposed.subjects.map((subject) => subject.id);
+    const ids = [...new Set(named)];
     const visible = await this.prisma.intentItem.count({
-      where: { workspaceId: run.workspaceId, id: { in: named }, ...visibleItems() },
+      where: { workspaceId: run.workspaceId, id: { in: ids }, ...visibleItems() },
     });
-    if (visible !== named.length) {
+    if (visible !== ids.length) {
       throw cloudAgentRunError(
         CloudAgentRunErrorCode.WorkflowNotAllowed,
         'This proposal decides product rules of a domain your access does not include; a member who can see them has to accept it',
         HttpStatus.FORBIDDEN,
       );
     }
-    const { decisions } = await this.intentReview.review(
-      run.workspaceId,
-      { id: actor.id, role },
-      intentReviewInput(run, version, proposed),
-    );
-    return { decisions };
+    return { id: actor.id, role };
+  }
+
+  /**
+   * One delivery of the named rules that are accepted and not yet in effect, as the accepting
+   * member. It commits in its own transaction, as the review does; an acceptance lost after it finds
+   * the rules in effect and records nothing more. A refusal leaves the acceptance standing.
+   */
+  private async recordIntentDelivery(
+    run: CloudAgentRun,
+    version: number,
+    reviewer: { id: string; role: string },
+    itemIds: string[],
+  ): Promise<AppliedIntentDelivery> {
+    // Another release recorded between the preview and the record moves the ledger's head. That says
+    // nothing against these rules, so the delivery is read and recorded again.
+    for (let attempt = 1; ; attempt++) {
+      const applied = await this.tryIntentDelivery(run, version, reviewer, itemIds);
+      if (applied !== 'head_moved' || attempt === DELIVERY_ATTEMPTS) {
+        return applied === 'head_moved'
+          ? { delivered: [], skipped: [], refused: 'Other deliveries kept being recorded at the same time.' }
+          : applied;
+      }
+    }
+  }
+
+  private async tryIntentDelivery(
+    run: CloudAgentRun,
+    version: number,
+    reviewer: { id: string; role: string },
+    itemIds: string[],
+  ): Promise<AppliedIntentDelivery | 'head_moved'> {
+    try {
+      const previews = await this.intentRelease.previewMany(run.workspaceId, itemIds);
+      const due = previews.filter((rule) => rule.authority === 'accepted' && rule.effectivity !== 'effective');
+      const delivered = due.map((rule) => rule.itemId);
+      const skipped = itemIds.filter((id) => !delivered.includes(id));
+      if (due.length === 0) return { delivered, skipped };
+      await this.intentRelease.record(run.workspaceId, reviewer, {
+        idempotencyKey: deliveryKey(run.id, version),
+        expectedHeadSeq: due[0]!.headSeq,
+        kind: 'release',
+        // Unique in the ledger: a run without an issue has only its id, and one run may deliver from several proposals.
+        deliveredRef: `${run.issueKey ?? run.id} ${this.now().toISOString().slice(0, 10)} #${run.runOrdinal} proposal ${version}`,
+        included: due.map((rule) => ({ itemId: rule.itemId, contentHash: rule.contentHash })),
+        retired: [],
+      });
+      return { delivered, skipped };
+    } catch (error) {
+      if (!(error instanceof IntentPublicException)) throw error;
+      if (error.publicError.code === IntentErrorCode.ReleaseOutOfOrder) return 'head_moved';
+      return { delivered: [], skipped: [], refused: error.publicError.message };
+    }
   }
 
   async requestChanges(workspaceId: string, runId: string, version: number, actorId: string, text: string) {
@@ -863,21 +975,25 @@ export class CloudAgentRunScopeService {
    * read); anyone else, and a caller that names no reader, gets its id and version.
    */
   private async withReviewers(workspaceId: string, rows: CloudAgentRunSpecVersion[], viewerRole?: string) {
-    const named = rows.flatMap((row) =>
-      ((row.content as unknown as SpecContent).intentReview?.subjects ?? []).map((subject) => subject.id),
-    );
+    const named = rows.flatMap((row) => {
+      const content = row.content as unknown as SpecContent;
+      return [
+        ...(content.intentReview?.subjects ?? []).map((subject) => subject.id),
+        ...(content.intentDelivery?.itemIds ?? []),
+      ];
+    });
     const readsIntent =
       named.length > 0 &&
       viewerRole !== undefined &&
       (await isIntentEnabled(this.prisma, workspaceId, viewerRole, this.intent));
-    const readable = new Set(
+    const readable = new Map(
       readsIntent
         ? (
             await this.prisma.intentItem.findMany({
               where: { workspaceId, id: { in: named }, ...visibleItems() },
-              select: { id: true },
+              select: { id: true, title: true },
             })
-          ).map((item) => item.id)
+          ).map((item) => [item.id, item.title])
         : [],
     );
     const ids = [...new Set(rows.flatMap((row) => [row.reviewedBy, row.authoredBy]).filter((id) => id !== null))];
@@ -899,6 +1015,10 @@ export class CloudAgentRunScopeService {
       return {
         ...spec,
         intentReview,
+        // Each rule by its title as it is now, for a reader who may see it; its id alone otherwise.
+        intentDelivery: spec.intentDelivery && {
+          items: spec.intentDelivery.itemIds.map((id) => (readable.has(id) ? { id, title: readable.get(id) } : { id })),
+        },
         reviewedByEmail: (row.reviewedBy && emails.get(row.reviewedBy)) || null,
         // Never null for a person's version: a member who left is named by id, as `acceptedSpec` does.
         authoredBy: row.authoredBy && (emails.get(row.authoredBy) ?? row.authoredBy),
@@ -1050,6 +1170,8 @@ export function projectSpec(row: CloudAgentRunSpecVersion) {
     epicDeviations: content.epicDeviations ?? [],
     intentReview: content.intentReview ?? null,
     intentReviewResult: content.intentReviewResult ?? null,
+    intentDelivery: content.intentDelivery ?? null,
+    intentDeliveryResult: content.intentDeliveryResult ?? null,
     proposedAt: row.proposedAt.toISOString(),
     reviewedBy: row.reviewedBy,
     authoredBy: row.authoredBy,

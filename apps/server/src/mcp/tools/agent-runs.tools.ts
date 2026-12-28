@@ -196,7 +196,7 @@ export class AgentRunsTools {
     name: 'agent_run_accept',
     annotations: toolAnnotations('agent_run_accept'),
     description:
-      'Accept a run’s latest proposed specification as the user; the run goes on to its next phase with it. It also makes the product intent review decisions listed in `latestSpec.intentReview`, in the user’s name. Do this only when the user told you to accept this version.',
+      'Accept a run’s latest proposed specification as the user; the run goes on to its next phase with it. It also makes the product intent review decisions listed in `latestSpec.intentReview`, and records the delivery of the rules listed in `latestSpec.intentDelivery`, in the user’s name. Do this only when the user told you to accept this version.',
     parameters: AcceptSchema,
   })
   agentRunAccept(args: unknown, _context: Context, request: Request) {
@@ -211,7 +211,7 @@ export class AgentRunsTools {
     name: 'agent_run_revise',
     annotations: toolAnnotations('agent_run_revise'),
     description:
-      'Replace the text of a run’s latest proposed specification with the user’s own `markdown` and accept it in the same step; the run goes on to its next phase with that text. Only the text changes: the repositories and the product intent review decisions stay as proposed and are accepted with it. To change those, use agent_run_request_changes. Do this only when the user told you to hand this text over.',
+      'Replace the text of a run’s latest proposed specification with the user’s own `markdown` and accept it in the same step; the run goes on to its next phase with that text. Only the text changes: the repositories, the product intent review decisions in `latestSpec.intentReview` and the rule deliveries in `latestSpec.intentDelivery` stay as proposed, and are accepted, made and recorded with it in the user’s name. To change those, use agent_run_request_changes. Do this only when the user told you to hand this text over.',
     parameters: ReviseSchema,
   })
   agentRunRevise(args: unknown, _context: Context, request: Request) {

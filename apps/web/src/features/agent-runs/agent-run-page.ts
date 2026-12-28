@@ -184,6 +184,7 @@ const ISO_TIME = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g;
 const TRIGGER_TEXT: Record<string, string> = {
   jira_label: 'Started by the Jira label',
   jira_status: 'Started by the Jira status',
+  jira_child: 'Started by the Jira status of a child issue',
   manual: 'Started',
   rerun: 'Started as a re-run',
 };
