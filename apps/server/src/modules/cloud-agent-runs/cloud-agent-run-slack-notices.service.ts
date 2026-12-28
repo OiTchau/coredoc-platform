@@ -166,7 +166,7 @@ export class CloudAgentRunSlackNotices {
     const warnings = () =>
       unresolved
         ? [
-            `The Slack message about this run was not sent to the assignee of ${unresolved} covered ${unresolved === 1 ? 'story' : 'stories'}: Jira gave no email for them, or Slack has no user with it.`,
+            `The Slack message about this run was not sent to the assignee of ${unresolved} covered ${unresolved === 1 ? 'story' : 'stories'}: Jira gave no email for them, Slack has no user with it, or the message could not be sent.`,
           ]
         : [];
     try {
@@ -179,20 +179,27 @@ export class CloudAgentRunSlackNotices {
       const reporter = emailOf(person(await jira.getIssue(jiraIssueId, ['reporter']), 'reporter'));
       const told = new Set(reporter ? [reporter] : []);
       for (const key of (releaseScopeOf(run)?.issueKeys ?? []).filter((story) => !informed.includes(story))) {
-        const assignee = await jira
-          .getIssue(key, ['assignee'])
-          .then((story) => person(story, 'assignee'))
-          .catch((error) => {
-            // A story deleted since the run was created has nobody to tell.
-            if (error instanceof JiraNotFoundError) return null;
-            throw error;
-          });
-        const email = emailOf(assignee);
-        if (assignee && !(email && told.has(email))) {
-          const userId = email ? await client.lookupUserByEmail(email) : null;
-          if (userId) await client.postMessage(userId, [INFORMED_TEXT, key, runUrl].filter(Boolean).join(' '));
-          else unresolved += 1;
-          if (email) told.add(email);
+        try {
+          const assignee = await jira
+            .getIssue(key, ['assignee'])
+            .then((story) => person(story, 'assignee'))
+            .catch((error) => {
+              // A story deleted since the run was created has nobody to tell.
+              if (error instanceof JiraNotFoundError) return null;
+              throw error;
+            });
+          const email = emailOf(assignee);
+          if (assignee && !(email && told.has(email))) {
+            const userId = email ? await client.lookupUserByEmail(email) : null;
+            if (userId) await client.postMessage(userId, [INFORMED_TEXT, key, runUrl].filter(Boolean).join(' '));
+            else unresolved += 1;
+            if (email) told.add(email);
+          }
+        } catch (error) {
+          // Slack being unreachable is tried again with the whole notice. Anything else is about this
+          // one story, and must not keep the reporter from being asked to act.
+          if (error instanceof SlackError && error.transient) throw error;
+          unresolved += 1;
         }
         informed.push(key);
       }
@@ -298,6 +305,15 @@ export class CloudAgentRunSlackNotices {
         if (patch.informed?.length) {
           const informed = [...new Set([...(current.informed ?? []), ...patch.informed])];
           await tx.cloudAgentRun.update({ where: { id: locked.id }, data: { slackNotice: { ...current, informed } } });
+        }
+        // Those stories are not tried again, so what went wrong with them is said now or never.
+        if (warnings.length) {
+          await appendRunEvents(
+            tx,
+            { workspaceId: locked.workspaceId, runId: locked.id },
+            warnings.map((text) => ({ type: ServerEventType.RunEvent, payload: { code: RunEventCode.Warning, text } })),
+            at,
+          );
         }
         return;
       }

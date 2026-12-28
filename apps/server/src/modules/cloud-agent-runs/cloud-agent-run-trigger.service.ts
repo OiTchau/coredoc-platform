@@ -118,14 +118,20 @@ export class CloudAgentRunTrigger {
     await start(triggerJql(jira.projectKeys, settings.triggerLabel), DEFAULT_WORKFLOW_ID, RunTrigger.JiraLabel);
     for (const [workflowId, trigger] of Object.entries(workflowTriggersOf(settings))) {
       // A status or issue type Jira does not know fails this trigger's search on every tick; the
-      // other workflows' triggers still run.
-      try {
-        if (trigger.children) {
+      // other workflows' triggers still run, and so does this workflow's other search.
+      if (trigger.children) {
+        try {
           await this.startForChildren(workspaceId, owned, jira, client, workflowId, {
             ...trigger,
             children: trigger.children,
           });
+        } catch (error) {
+          this.logger.error(
+            `The child trigger of workflow "${workflowId}" failed in workspace ${workspaceId}: ${(error as Error).message}`,
+          );
         }
+      }
+      try {
         await start(
           statusTriggerJql(jira.projectKeys, trigger, this.now()),
           workflowId,
