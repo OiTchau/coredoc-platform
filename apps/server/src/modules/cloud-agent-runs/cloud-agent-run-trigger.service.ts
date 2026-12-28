@@ -8,6 +8,7 @@ import { jqlString } from './cloud-agent-run-issue-reader.js';
 import { CloudAgentRunJiraConnector } from './cloud-agent-run-jira-connector.js';
 import { CloudAgentRunSettingsService } from './cloud-agent-run-settings.service.js';
 import { CloudAgentRunService, type TriggeredIssue } from './cloud-agent-run.service.js';
+import { sameStatusName } from './jira-outcome.js';
 import { isWholeReview, uncoveredStories } from './release-scope.js';
 import { isTerminalRunStatus, RunTrigger } from './run-states.js';
 import { CLOUD_AGENT_RUNS_CLOCK, type Clock, systemClock } from './run-store.js';
@@ -70,6 +71,13 @@ function asParentIssue(item: Record<string, unknown>): TriggeredIssue | null {
 /** The search result's parent carries no project field; an issue key is its project's key, a dash and a number. */
 function projectOfKey(issueKey: string): string {
   return issueKey.slice(0, issueKey.lastIndexOf('-'));
+}
+
+/** Jira sends a parent's status with it in a child's search result. */
+function parentStatusOf(item: Record<string, unknown>): string | null {
+  const name = (item.fields as { parent?: { fields?: { status?: { name?: unknown } } } } | undefined)?.parent?.fields
+    ?.status?.name;
+  return typeof name === 'string' ? name : null;
 }
 
 @Injectable()
@@ -183,7 +191,7 @@ export class CloudAgentRunTrigger {
   ): Promise<void> {
     const { children } = trigger;
     const jql = statusTriggerJql(jira.projectKeys, { ...children, since: trigger.since }, this.now());
-    const parents = new Map<string, { issue: TriggeredIssue; stories: string[] }>();
+    const parents = new Map<string, { issue: TriggeredIssue; stories: string[]; status: string | null }>();
     const projects = new Set(jira.projectKeys);
     await this.eachBatch(workspaceId, client, jql, [...TRIGGER_FIELDS, 'parent'], workflowId, async (items) => {
       for (const item of items) {
@@ -193,12 +201,16 @@ export class CloudAgentRunTrigger {
         // The search is limited to the connector's projects, but a child's parent may live in another
         // one: a run there would read and move an issue the workspace never gave the connector.
         if (parent && !projects.has(projectOfKey(parent.key))) continue;
-        const group = parents.get((parent ?? story).id) ?? { issue: parent ?? story, stories: [] };
+        const group = parents.get((parent ?? story).id) ?? {
+          issue: parent ?? story,
+          stories: [],
+          status: parent ? parentStatusOf(item) : null,
+        };
         if (parent) group.stories.push(story.key);
         parents.set(group.issue.id, group);
       }
     });
-    for (const { issue, stories } of parents.values()) {
+    for (const { issue, stories, status } of parents.values()) {
       const earlier = await this.prisma.cloudAgentRun.findMany({
         where: { workspaceId, jiraIssueId: issue.id },
         select: { workflow: true, releaseScope: true, status: true, finishedAt: true },
@@ -208,8 +220,14 @@ export class CloudAgentRunTrigger {
       // An issue without a parent names no stories: its review is of itself, once.
       const issueKeys = uncoveredStories(stories, reviews, this.now());
       if (stories.length === 0 ? reviews.some(isWholeReview) : issueKeys.length === 0) continue;
+      // A parent a person already moved to the workflow's status asked for the review of all of it: a
+      // partial one would move it back out, and the final review would never start.
       const mode =
-        stories.length === 0 || !(await this.hasChildrenToRelease(client, jira, issue, children)) ? 'final' : 'partial';
+        stories.length === 0 ||
+        sameStatusName(status, trigger.status) ||
+        !(await this.hasChildrenToRelease(client, jira, issue, children))
+          ? 'final'
+          : 'partial';
       await this.runs.createFromJira(
         workspaceId,
         settings,

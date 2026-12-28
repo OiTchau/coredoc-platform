@@ -708,7 +708,8 @@ export class CloudAgentRunScopeService {
         idempotencyKey: deliveryKey(run.id, version),
         expectedHeadSeq: due[0]!.headSeq,
         kind: 'release',
-        deliveredRef: `${run.issueKey} ${this.now().toISOString().slice(0, 10)} #${run.runOrdinal}`,
+        // Unique in the ledger: a run without an issue has only its id, and one run may deliver from several proposals.
+        deliveredRef: `${run.issueKey ?? run.id} ${this.now().toISOString().slice(0, 10)} #${run.runOrdinal} proposal ${version}`,
         included: due.map((rule) => ({ itemId: rule.itemId, contentHash: rule.contentHash })),
         retired: [],
       });

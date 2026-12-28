@@ -106,7 +106,12 @@ class FakeJira {
         const wire = (issue: FakeIssue) => ({
           id: issue.id,
           key: issue.key,
-          fields: { summary: `Summary of ${issue.key}`, labels: issue.labels, updated: '2026-10-10T08:00:00.000Z' },
+          fields: {
+            summary: `Summary of ${issue.key}`,
+            labels: issue.labels,
+            updated: '2026-10-10T08:00:00.000Z',
+            status: { name: issue.status },
+          },
         });
         const items: JiraIssue[] = this.issues
           .filter((issue) => projects?.includes(issue.key.split('-')[0]!) && matches(issue))
@@ -513,6 +518,19 @@ describe.skipIf(!TEST_DATABASE_URL)('starting cloud agent runs: Jira trigger and
           movesTo: undefined,
         }),
       ]);
+    });
+
+    it('a story released while its epic is already in the workflow’s status starts the final review, which leaves the epic there', async () => {
+      const { id, jira } = await reviewed();
+      jira.issues = [{ ...EPIC, status: TRIGGER.status }, story(1), story(3, 'In Progress')];
+
+      await trigger();
+      await trigger();
+
+      const [final, ...none] = await stored(id);
+      expect(none).toEqual([]);
+      expect(final).toMatchObject({ issueKey: 'ORD-10', movesTo: TRIGGER.status });
+      expect(final!.scope!.mode).toBe('final');
     });
 
     it('an epic a person moves to the workflow’s status gets its final review after partial ones, once', async () => {
