@@ -521,6 +521,8 @@ export function ScopeReview({
   const refresh = () => {
     void queryClient.invalidateQueries({ queryKey: ['ws', wsId, 'agent-runs', runId] });
     void queryClient.invalidateQueries({ queryKey: ['ws', wsId, 'agent-runs', 'list'] });
+    // Accepting may decide product rules and record their delivery: the Intent page shows both.
+    void queryClient.invalidateQueries({ queryKey: ['intent'] });
   };
   const accept = useMutation({ mutationFn: acceptAgentRunScope, onSuccess: refresh });
   const requestChanges = useMutation({

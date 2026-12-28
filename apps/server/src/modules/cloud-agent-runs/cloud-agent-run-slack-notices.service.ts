@@ -224,7 +224,10 @@ export class CloudAgentRunSlackNotices {
           } else unresolved += stories.length;
         } catch (error) {
           if (!aboutOneRecipient(error)) throw error;
+          // Slack's refusal may be the app's own (a revoked token, a missing scope) and pass by the
+          // run's next wait, so these stories are not marked: their assignee is tried again then.
           unresolved += stories.length;
+          continue;
         }
         informed.push(...stories);
       }
