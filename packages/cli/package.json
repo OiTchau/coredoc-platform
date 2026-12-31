@@ -41,12 +41,12 @@
     "@coredoc/db": "workspace:*",
     "@coredoc/mcp": "workspace:*",
     "@coredoc/profile-parser": "workspace:*",
-    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@modelcontextprotocol/sdk": "^1.32.0",
     "@openrouter/ai-sdk-provider": "3.0.0",
     "ai": "^7.0.103",
     "commander": "^12.0.0",
     "typescript": ">=5.0.0",
-    "zod": "^4.0.0"
+    "zod": "^4.6.6"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
