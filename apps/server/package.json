@@ -31,7 +31,7 @@
     "@coredoc/core": "workspace:*",
     "@coredoc/db": "workspace:*",
     "@coredoc/mcp": "workspace:*",
-    "@modelcontextprotocol/sdk": "^1.25.3",
+    "@modelcontextprotocol/sdk": "^1.32.0",
     "@nestjs/common": "^11.0.0",
     "@nestjs/core": "^11.0.0",
     "@nestjs/jwt": "^11.0.0",
@@ -51,7 +51,7 @@
     "posthog-node": "^5.28.11",
     "reflect-metadata": "^0.2.1",
     "rxjs": "^7.8.1",
-    "tar": "^7.5.20",
+    "tar": "^8.2.2",
     "yaml": "^2.8.2",
     "zod": "^4.3.5"
   },

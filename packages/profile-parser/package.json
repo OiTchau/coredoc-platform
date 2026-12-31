@@ -67,7 +67,7 @@
     "@cursorless/tree-sitter-wasms": "0.10.0",
     "@scip-code/scip": "^0.8.1",
     "@sourcegraph/scip-typescript": "0.4.0",
-    "fast-xml-parser": "^5.5.8",
+    "fast-xml-parser": "^5.12.1",
     "tree-sitter-c-sharp": "https://github.com/yvp-core/tree-sitter-c-sharp/releases/download/0.23.5-coredoc.1/tree-sitter-c-sharp-0.23.5-coredoc.1.tgz",
     "typescript": ">=5.0.0",
     "web-tree-sitter": "0.27.0",
