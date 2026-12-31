@@ -33,7 +33,7 @@ import { type BotGithubOptions, botGithub, checkBotPermissions, requireBot } fro
 import { pullFeedback } from '../github/pull-feedback.js';
 import { sdkPlugins } from '../manifest.js';
 import { type PackageRegistry, writeUserRegistryConfig } from '../package-registries.js';
-import type { RunnerApiClient } from '../runner-api.js';
+import { LeaseLostError, type RunnerApiClient } from '../runner-api.js';
 import { type TurnExecutor, type TurnIO, type TurnResult, TurnAbandoned } from '../runner.js';
 import { deliver } from '../delivery/deliver.js';
 import { failedOutcome as failed, reportingFailures, TurnFailure } from '../turn-failure.js';
@@ -594,7 +594,7 @@ export class ClaudeExecutor implements TurnExecutor {
     const closesBefore = control.closes ?? 0;
     let previous: SessionOutcome | null = null;
     for (;;) {
-      const next = keys ? runnable(keys, session) : null;
+      const next = keys ? await this.nextKey(io, keys, session) : null;
       if (keys && !next) {
         return {
           failure: allKeysExhausted(keys, session),
@@ -631,12 +631,44 @@ export class ClaudeExecutor implements TurnExecutor {
       outcome.result ??= previous?.result ?? null;
       outcome.ranOn = session;
       if (!outcome.rotate) return outcome;
-      const then = keys && runnable(keys, session);
-      this.log(
-        `subscription key ${key?.label} reached its limit${then && then.session === session ? `; continuing with ${then.key.label}` : ''}`,
-      );
+      this.log(`subscription key ${key?.label} reached its limit`);
       previous = outcome;
     }
+  }
+
+  /** The key and the model the session runs on next: the model it is on, else the phase's fallback. */
+  private async nextKey(
+    io: TurnIO,
+    keys: SubscriptionKeys,
+    session: SessionModel,
+  ): Promise<{ key: SubscriptionKey; session: SessionModel } | null> {
+    for (const candidate of [session, session.fallback]) {
+      const key = candidate && (await this.assignedKey(io, keys, candidate.model));
+      if (key) {
+        this.log(`the session runs on subscription key ${key.label}`);
+        return { key, session: candidate };
+      }
+    }
+    return null;
+  }
+
+  /** The server's choice, which knows what the other runners use; this process's own when it gives none. */
+  private async assignedKey(
+    io: TurnIO,
+    keys: SubscriptionKeys,
+    model: string | null | undefined,
+  ): Promise<SubscriptionKey | null> {
+    try {
+      const answer = await io.assignSubscriptionKey({ model: model ?? null, keys: keys.report() });
+      if (answer) {
+        keys.adopt(answer.keys);
+        return answer.label === null ? null : (keys.named(answer.label) ?? keys.current(model));
+      }
+    } catch (error) {
+      if (error instanceof LeaseLostError) throw error;
+      this.log(`the server assigned no subscription key: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    return keys.current(model);
   }
 
   private async runSessionOnce(
@@ -1082,16 +1114,9 @@ function missingLimit(turn: TurnAssignment): TurnOutcome | null {
   return null;
 }
 
-/** The key and the model the session can run on now: the model it is on, else the phase's fallback. */
-function runnable(
-  keys: SubscriptionKeys,
-  session: SessionModel,
-): { key: SubscriptionKey; session: SessionModel } | null {
-  const key = keys.current(session.model);
-  if (key) return { key, session };
-  const { fallback } = session;
-  const backup = fallback && keys.current(fallback.model);
-  return fallback && backup ? { key: backup, session: fallback } : null;
+/** Whether some key can still run the session, as far as this process knows. */
+function runnable(keys: SubscriptionKeys, session: SessionModel): boolean {
+  return [session, session.fallback].some((candidate) => candidate && keys.current(candidate.model) !== null);
 }
 
 /** The activity line of a session that moved to its phase's fallback; the run page shows what follows the tag. */

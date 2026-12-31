@@ -44,7 +44,34 @@ const keys = (now: () => number) =>
   );
 
 describe('SubscriptionKeys', () => {
-  it('uses the first key until it is exhausted, and returns to it once its limit resets', () => {
+  it('uses the least used key, which moves as usage is read', () => {
+    const now = 1_000_000;
+    const pool = keys(() => now);
+    const resetsAt = new Date(now + HOUR).toISOString();
+    pool.recordUsage('a', { fiveHour: { utilization: 40, resetsAt } });
+    expect(pool.current()?.label).toBe('b');
+    pool.recordUsage('b', { sevenDay: { utilization: 60, resetsAt } });
+    expect(pool.current()?.label).toBe('a');
+  });
+
+  it('takes over what the token’s runners know together, and ignores a key it does not have', () => {
+    const now = 1_000_000;
+    const pool = keys(() => now);
+    const until = new Date(now + HOUR).toISOString();
+    const status = { active: false, exhaustedUntil: null, fiveHour: null, sevenDay: null, checkedAt: null };
+    pool.adopt([
+      { ...status, label: 'a', exhaustedUntil: until, models: [{ name: 'Fable', utilization: 30, resetsAt: until }] },
+      { ...status, label: 'other' },
+    ]);
+
+    expect(pool.current()?.label).toBe('b');
+    expect(pool.report()).toMatchObject([
+      { label: 'a', exhaustedUntil: until, models: [{ name: 'Fable', utilization: 30 }] },
+      { label: 'b', exhaustedUntil: null },
+    ]);
+  });
+
+  it('sets an exhausted key aside, and returns to it once its limit resets', () => {
     let now = 1_000_000;
     const pool = keys(() => now);
     expect(pool.current()?.label).toBe('a');
@@ -212,6 +239,7 @@ describe('a model’s own limit', () => {
     pool.recordRateLimit('a', { status: 'rejected', ...unnamed }, FABLE, true);
     pool.recordRateLimit('a', { status: 'allowed_warning', ...unnamed, utilization: 1 }, FABLE, true);
     expect(pool.report()[0]?.models).toEqual([{ name: 'Fable', utilization: 90, resetsAt: null }]);
+    pool.markExhausted('b', 1_000_000 + HOUR);
     expect(pool.current(FABLE)?.label).toBe('a');
 
     // A window the event names is recorded as it is, and so is the session's own off a fallback.
