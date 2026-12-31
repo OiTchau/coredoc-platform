@@ -1774,6 +1774,38 @@ describe('Claude executor in the runner loop', () => {
           });
         });
 
+        it('asks again after a refusal, also when every other key was at a limit as the session started', async () => {
+          const until = new Date(resetsAt * 1000).toISOString();
+          api.assignKey = ({ keys }) =>
+            keys[0]!.exhaustedUntil
+              ? { label: 'c', keys }
+              : { label: 'a', keys: keys.map((key, index) => (index > 0 ? { ...key, exhaustedUntil: until } : key)) };
+          const { done, sessions } = runWithKeys(pool());
+
+          await expect(done).resolves.toBe('completed');
+          expect(sessions.map(({ token }) => token)).toEqual(['tok-a', 'tok-c']);
+          expect(api.completions[0]!.body).toMatchObject({ outcome: { kind: 'ended' } });
+        });
+
+        it('reports the refusal of the last key before the turn fails, and that the session is over', async () => {
+          api.assignKey = ({ keys }) => ({ label: keys[0]!.exhaustedUntil ? null : 'a', keys });
+          const { done, sessions } = runWithKeys(new SubscriptionKeys([{ label: 'a', token: 'tok-a' }]));
+
+          await expect(done).resolves.toBe('completed');
+          expect(sessions).toHaveLength(1);
+          expect(api.keyRequests.map(({ keys }) => keys[0]!.exhaustedUntil)).toEqual([
+            null,
+            new Date(resetsAt * 1000).toISOString(),
+          ]);
+          expect(api.events.filter((event) => event.type === 'done')).toMatchObject([{ ok: false }]);
+          expect(api.completions[0]!.body).toMatchObject({
+            outcome: {
+              kind: 'failed',
+              reason: expect.stringContaining('Every subscription key is at its usage limit'),
+            },
+          });
+        });
+
         it('fails with the reset the other runners learned when the server has no key left', async () => {
           const until = new Date(resetsAt * 1000).toISOString();
           api.assignKey = ({ keys }) => ({

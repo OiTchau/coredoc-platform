@@ -16,6 +16,7 @@ import {
   type ResolvedManifest,
   type ResolvedWorkflow,
   RunFailureCode,
+  type RunnerEvent,
   RunnerStartupProblemCode,
   ToolAccess,
   defaultRetryDelay,
@@ -596,6 +597,11 @@ export class ClaudeExecutor implements TurnExecutor {
     for (;;) {
       const next = keys ? await this.nextKey(io, keys, session) : null;
       if (keys && !next) {
+        if (previous?.result) {
+          await io.emit([doneEvent(previous.result, false, turn)]).catch((error) => {
+            this.log(`the session's end was not recorded: ${error instanceof Error ? error.message : String(error)}`);
+          });
+        }
         return {
           failure: allKeysExhausted(keys, session),
           result: previous?.result ?? null,
@@ -661,7 +667,7 @@ export class ClaudeExecutor implements TurnExecutor {
     try {
       const answer = await io.assignSubscriptionKey({ model: model ?? null, keys: keys.report() });
       if (answer) {
-        keys.adopt(answer.keys);
+        keys.recordShared(answer.keys);
         return answer.label === null ? null : (keys.named(answer.label) ?? keys.current(model));
       }
     } catch (error) {
@@ -794,10 +800,8 @@ export class ClaudeExecutor implements TurnExecutor {
                 // Read before the key is set aside: the windows say when it resets if the stream did not.
                 await recordPlanUsage(keys, key.label, stream.planUsage);
                 keys.markExhausted(key.label, rejectedResetsAt ?? null, text, model);
-                if (!closed) {
-                  if (runnable(keys, session)) outcome.rotate = true;
-                  else fail(allKeysExhausted(keys, session));
-                }
+                // Also after the last key this process knows of: asking for the next one reports the refusal.
+                if (!closed) outcome.rotate = true;
               }
             } else if (!parked) {
               const failure = classifyModelFailure({
@@ -832,13 +836,7 @@ export class ClaudeExecutor implements TurnExecutor {
           events.push(...activity.flush());
           // A session continuing under another key is not done.
           if (!outcome.rotate) {
-            events.push({
-              type: 'done',
-              ok: outcome.failure === null,
-              costUsd: spendOf(message, turn)?.costUsd,
-              numTurns: message.num_turns,
-              durationMs: message.duration_ms,
-            });
+            events.push(doneEvent(message, outcome.failure === null, turn));
           }
         }
         await io.emit(events);
@@ -1114,11 +1112,6 @@ function missingLimit(turn: TurnAssignment): TurnOutcome | null {
   return null;
 }
 
-/** Whether some key can still run the session, as far as this process knows. */
-function runnable(keys: SubscriptionKeys, session: SessionModel): boolean {
-  return [session, session.fallback].some((candidate) => candidate && keys.current(candidate.model) !== null);
-}
-
 /** The activity line of a session that moved to its phase's fallback; the run page shows what follows the tag. */
 function fallbackNotice(keys: SubscriptionKeys, session: SessionModel): string {
   const resetsAt = keys.nextResetAt(session.fallbackFor)?.toISOString();
@@ -1171,6 +1164,16 @@ async function recordPlanUsage(
 function sessionFailureOutcome(failure: SessionFailure): TurnOutcome {
   if (failure.transient) return { kind: 'transient', reason: failure.reason.slice(0, 2_000) };
   return failed(new TurnFailure(failure.code, failure.reason));
+}
+
+function doneEvent(result: NonNullable<SessionOutcome['result']>, ok: boolean, turn: TurnAssignment): RunnerEvent {
+  return {
+    type: 'done',
+    ok,
+    costUsd: spendOf(result, turn)?.costUsd,
+    numTurns: result.num_turns,
+    durationMs: result.duration_ms,
+  };
 }
 
 function lastMessageOf(result: SessionOutcome['result']): string | null {

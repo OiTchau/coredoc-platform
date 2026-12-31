@@ -101,6 +101,7 @@ interface KeyState {
 // hitting its limit once more. Persist it if runners restart often enough for that to matter.
 export class SubscriptionKeys {
   private readonly states = new Map<string, KeyState>();
+  private shared: SubscriptionKeyStatus[] = [];
 
   constructor(
     private readonly keys: SubscriptionKey[],
@@ -131,26 +132,25 @@ export class SubscriptionKeys {
     return this.keys.find((key) => key.label === label) ?? null;
   }
 
-  /** What the token's runners know together replaces what this process knew. */
-  adopt(statuses: SubscriptionKeyStatus[]): void {
-    const epoch = (iso: string | null | undefined) => (iso ? Date.parse(iso) : null);
-    for (const status of statuses) {
-      if (!this.states.has(status.label)) continue;
-      this.states.set(status.label, {
-        exhaustedUntil: epoch(status.exhaustedUntil),
-        exhaustedSince: epoch(status.exhaustedSince),
-        fiveHour: status.fiveHour,
-        sevenDay: status.sevenDay,
-        models: new Map((status.models ?? []).map(({ name, ...window }) => [name, window])),
-        checkedAt: epoch(status.checkedAt),
-      });
-    }
+  /**
+   * What the token's runners know together, for when a key is back. Kept apart from what this process
+   * learned: only that is reported, so it neither forgets its own refusal nor confirms another's.
+   */
+  recordShared(statuses: SubscriptionKeyStatus[]): void {
+    this.shared = statuses;
   }
 
   /** When the first key that cannot run `model` is usable again. */
   nextResetAt(model?: string | null): Date | null {
     const at = new Date(this.now());
-    const resets = this.statuses().flatMap((key) => keyBlockedUntil(key, model, at) ?? []);
+    const resets = this.statuses().flatMap((own) => {
+      const shared = this.shared.find((key) => key.label === own.label);
+      const until = Math.max(
+        keyBlockedUntil(own, model, at) ?? 0,
+        shared ? (keyBlockedUntil(shared, model, at) ?? 0) : 0,
+      );
+      return until > 0 ? [until] : [];
+    });
     return resets.length > 0 ? new Date(Math.min(...resets)) : null;
   }
 

@@ -54,21 +54,43 @@ describe('SubscriptionKeys', () => {
     expect(pool.current()?.label).toBe('a');
   });
 
-  it('takes over what the token’s runners know together, and ignores a key it does not have', () => {
-    const now = 1_000_000;
-    const pool = keys(() => now);
-    const until = new Date(now + HOUR).toISOString();
-    const status = { active: false, exhaustedUntil: null, fiveHour: null, sevenDay: null, checkedAt: null };
-    pool.adopt([
-      { ...status, label: 'a', exhaustedUntil: until, models: [{ name: 'Fable', utilization: 30, resetsAt: until }] },
-      { ...status, label: 'other' },
-    ]);
+  describe('what the token’s runners know together', () => {
+    const free = { active: false, exhaustedUntil: null, fiveHour: null, sevenDay: null, checkedAt: null };
 
-    expect(pool.current()?.label).toBe('b');
-    expect(pool.report()).toMatchObject([
-      { label: 'a', exhaustedUntil: until, models: [{ name: 'Fable', utilization: 30 }] },
-      { label: 'b', exhaustedUntil: null },
-    ]);
+    it('does not make this runner forget, or stop reporting, a key it was refused itself', () => {
+      const now = 1_000_000;
+      const pool = keys(() => now);
+      pool.markExhausted('a', now + HOUR);
+      pool.recordShared([
+        { ...free, label: 'a' },
+        { ...free, label: 'b' },
+      ]);
+
+      expect(pool.report()[0]).toMatchObject({ label: 'a', exhaustedUntil: new Date(now + HOUR).toISOString() });
+      expect(pool.current()?.label).toBe('b');
+    });
+
+    it('is not reported back as this runner’s own, so a later reading can lift another runner’s limit', () => {
+      let now = 1_000_000;
+      const pool = keys(() => now);
+      pool.recordShared([{ ...free, label: 'a', exhaustedUntil: new Date(now + 5 * HOUR).toISOString() }]);
+      now += HOUR;
+      pool.recordUsage('a', { fiveHour: { utilization: 5, resetsAt: new Date(now + HOUR).toISOString() } });
+
+      expect(pool.report()[0]).toMatchObject({ label: 'a', exhaustedUntil: null, fiveHour: { utilization: 5 } });
+    });
+
+    it('says when a key is back that this runner was never refused', () => {
+      const now = 1_000_000;
+      const pool = keys(() => now);
+      const until = (hours: number) => new Date(now + hours * HOUR).toISOString();
+      pool.markExhausted('a', now + 3 * HOUR);
+      pool.recordShared([
+        { ...free, label: 'a' },
+        { ...free, label: 'b', exhaustedUntil: until(2) },
+      ]);
+      expect(pool.nextResetAt()).toEqual(new Date(now + 2 * HOUR));
+    });
   });
 
   it('sets an exhausted key aside, and returns to it once its limit resets', () => {
